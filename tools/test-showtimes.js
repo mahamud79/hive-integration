@@ -21,3 +21,18 @@ for (const n of names) {
     '  | ' + n.slice(0, 55)
   );
 }
+
+// Regression cases reported by Stephen (Locomotive Live).
+const regressionCases = [
+  ['Tipsy Rodeo (Doors 5:30PM Start 7:00PM)', '19:00', '17:30'],
+  ['Event 5pm - 9pm', '17:00', null],
+  ['Hip-Hop Orchestra (Doors: 6:00 PM, Show Starts 7:30 PM)', '19:30', '18:00'],
+  ['K-Pop Superstars (Door 5PM, Start 8PM)', '20:00', '17:00'],
+];
+for (const [name, expectedStart, expectedDoor] of regressionCases) {
+  const actual = parseShowtimes(name);
+  if (actual.start?.text !== expectedStart || (expectedDoor && actual.door?.text !== expectedDoor)) {
+    throw new Error(`Showtime regression failed for ${name}: ${JSON.stringify(actual)}`);
+  }
+}
+console.log(`Regression tests passed: ${regressionCases.length}`);

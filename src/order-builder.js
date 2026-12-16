@@ -2,6 +2,7 @@
 // applying the canonical event id so events and orders always line up.
 
 import { buildEventId, buildOccurrenceId } from './event-id.js';
+import { resolveEventStartAt } from './event-time.js';
 
 function isNonEmpty(v) {
   return typeof v === 'string' && v.trim().length > 0;
@@ -139,8 +140,16 @@ export function buildEventPayload(ev) {
   const name =
     firstNonEmptyString(ev.name);
 
-  const startAt =
+  let startAt =
     firstNonEmptyString(ev.start_at);
+
+  if (!startAt) {
+    try {
+      startAt = resolveEventStartAt(ev);
+    } catch (error) {
+      throw new ValidationError(error.message);
+    }
+  }
 
   if (!name) {
     throw new ValidationError(
@@ -324,13 +333,24 @@ export function buildOrderPayload(input) {
     );
   }
 
-  if (
-    !event ||
-    !isNonEmpty(event.name) ||
-    !isNonEmpty(event.start_at)
-  ) {
+  if (!event || !isNonEmpty(event.name)) {
     throw new ValidationError(
-      'event.name and event.start_at are required to map the order'
+      'event.name is required to map the order'
+    );
+  }
+
+  // Resolve the event time with the same source-only fallback used by
+  // buildEventPayload. This keeps event and order IDs deterministic.
+  let eventStartAt;
+  try {
+    eventStartAt = resolveEventStartAt(event);
+  } catch (error) {
+    throw new ValidationError(error.message);
+  }
+
+  if (!isNonEmpty(eventStartAt) || Number.isNaN(Date.parse(eventStartAt))) {
+    throw new ValidationError(
+      'event.start_at is required or must be resolvable from event date, showtime and timezone'
     );
   }
 
@@ -350,10 +370,10 @@ export function buildOrderPayload(input) {
   );
 
   const eventId = sourceId
-    ? buildOccurrenceId(sourceId, event.start_at)
+    ? buildOccurrenceId(sourceId, eventStartAt)
     : buildEventId(
         event.name,
-        event.start_at,
+        eventStartAt,
         city
       );
 
@@ -469,44 +489,33 @@ export function buildOrderPayload(input) {
   const currencyCode =
     firstNonEmptyString(currency).toUpperCase();
 
-  if (/^[A-Z]{3}$/.test(currencyCode)) {
+  if (currencyCode && !/^[A-Z]{3}$/.test(currencyCode)) {
+    throw new ValidationError('currency must be a three-letter ISO 4217 code');
+  }
+  if (currencyCode) {
     order.currency = currencyCode;
   }
 
-  const orderTotal = Number(value);
+  // Keep the source order total separate from ticket line prices. The
+  // total can include fees, tax, discounts or add-ons and must never be
+  // fabricated as the unit price of the first ticket.
+  const hasOrderValue = value !== undefined && value !== null && value !== '';
+  const orderTotal = hasOrderValue ? Number(value) : null;
 
-  const lineSum = order.items.reduce(
-    (sum, line) =>
-      sum +
-      (Number(line.price) || 0) *
-      (Number(line.quantity) || 1),
-    0
-  );
-
-  /*
-   * UK/EU checkouts price the ticket line at 0.00 and put the real
-   * money in add-ons, so without this Hive records a zero-value sale.
-   */
-  if (
-    lineSum === 0 &&
-    Number.isFinite(orderTotal) &&
-    orderTotal > 0
-  ) {
-    order.items[0].price = orderTotal;
-    order.items[0].quantity = 1;
-
-    console.warn(
-      'Zero-priced line items; using order total ' +
-      orderTotal +
-      ' for order ' +
-      order.order_id
-    );
+  if (hasOrderValue && (!Number.isFinite(orderTotal) || orderTotal < 0)) {
+    throw new ValidationError('value must be a finite, non-negative order total');
   }
 
-  if (
-    Number.isFinite(orderTotal) &&
-    orderTotal > 0
-  ) {
+  const lineTotalCents = order.items.reduce((sum, line) => {
+    return sum + Math.round(Number(line.price) * 100) * line.quantity;
+  }, 0);
+
+  if (!Number.isSafeInteger(lineTotalCents)) {
+    throw new ValidationError('ticket line total exceeds the supported monetary range');
+  }
+
+  if (hasOrderValue) {
+    // Preserve zero-value/free orders as valid source values too.
     order.value = orderTotal;
   }
 

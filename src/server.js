@@ -43,7 +43,7 @@ const PORT = Number(
 );
 
 const ALLOWED_ORIGINS = (
-  process.env.COLLECTOR_ALLOWED_ORIGIN || '*'
+  process.env.COLLECTOR_ALLOWED_ORIGIN || 'http://localhost:3000'
 )
   .split(',')
   .map((origin) => origin.trim())
@@ -51,6 +51,71 @@ const ALLOWED_ORIGINS = (
 
 const MAX_BODY_BYTES =
   256 * 1024;
+
+// Basic per-process abuse guard for public collection routes. For multi-instance
+// production deployments, use a shared Redis/API gateway limiter as well.
+const RATE_WINDOW_MS = Number(process.env.COLLECTOR_RATE_WINDOW_MS || 60_000);
+const RATE_MAX = Number(process.env.COLLECTOR_RATE_MAX || 120);
+const RATE_BUCKET_MAX = 20_000;
+const requestBuckets = new Map();
+let rateLimitChecks = 0;
+
+if (!Number.isSafeInteger(RATE_WINDOW_MS) || RATE_WINDOW_MS < 1 ||
+    !Number.isSafeInteger(RATE_MAX) || RATE_MAX < 1) {
+  throw new Error('COLLECTOR_RATE_WINDOW_MS and COLLECTOR_RATE_MAX must be positive safe integers');
+}
+
+function pruneRateBuckets(now) {
+  for (const [key, bucket] of requestBuckets) {
+    if (now - bucket.startedAt >= RATE_WINDOW_MS) requestBuckets.delete(key);
+  }
+}
+
+function rateLimitExceeded(ip) {
+  const now = Date.now();
+  rateLimitChecks += 1;
+  // Periodic cleanup bounds stale entries; the hard cap prevents unbounded
+  // growth if many unique source IPs arrive inside one window.
+  if (rateLimitChecks % 256 === 0 || requestBuckets.size >= RATE_BUCKET_MAX) {
+    pruneRateBuckets(now);
+  }
+
+  const key = ip || 'unknown';
+  const current = requestBuckets.get(key);
+  if (!current || now - current.startedAt >= RATE_WINDOW_MS) {
+    if (!current && requestBuckets.size >= RATE_BUCKET_MAX) return true;
+    requestBuckets.set(key, { startedAt: now, count: 1 });
+    return false;
+  }
+  current.count += 1;
+  return current.count > RATE_MAX;
+}
+
+// Only trust X-Forwarded-For when the deployment platform's proxy behaviour
+// has been verified and COLLECTOR_TRUST_PROXY=true is explicitly configured.
+function getClientIp(req) {
+  if (process.env.COLLECTOR_TRUST_PROXY === 'true') {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      const candidate = forwarded.split(',')[0].trim();
+      if (candidate) return candidate;
+    }
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function originAllowed(origin) {
+  // Non-browser/server-to-server requests may omit Origin.
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.includes('*')) return process.env.NODE_ENV !== 'production';
+  return ALLOWED_ORIGINS.some((allowed) => {
+    if (allowed === origin) return true;
+    if (allowed.startsWith('*.')) {
+      try { return new URL(origin).hostname.endsWith(allowed.slice(1)); } catch { return false; }
+    }
+    return false;
+  });
+}
 
 const {
   HIVE_CLIENT_ID,
@@ -755,6 +820,14 @@ const server =
             '/collect/event'
         )
       ) {
+        const requestOrigin = req.headers.origin;
+        if (!originAllowed(requestOrigin)) {
+          return sendJson(res, 403, { error: 'Forbidden', message: 'Origin not allowed' });
+        }
+        const clientIp = getClientIp(req);
+        if (rateLimitExceeded(clientIp)) {
+          return sendJson(res, 429, { error: 'RateLimitExceeded', message: 'Too many collection requests' });
+        }
         try {
           const payload =
             await readJsonBody(

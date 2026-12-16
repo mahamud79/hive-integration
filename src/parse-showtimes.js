@@ -32,11 +32,24 @@ function findTime(text, label) {
 
 export function parseShowtimes(name) {
   const text = String(name || '');
+  const door = findTime(text, '\\bdoors?\\b');
+  let start = findTime(text, '\\b(?:show\\s+)?starts?\\b');
 
-  return {
-    door: findTime(text, '\\bdoors?\\b'),
-    start: findTime(text, '\\bstarts?\\b'),
-  };
+  // Some event titles provide a simple range instead of explicit labels,
+  // e.g. "5pm - 9pm". In that format the first time is the event start.
+  if (!start && !door) {
+    const range = text.match(new RegExp(TIME + '\\s*(?:-|–|—|to)\\s*' + TIME, 'i'));
+    if (range) {
+      let hours = Number(range[1]) % 12;
+      if (range[3].toLowerCase() === 'p') hours += 12;
+      const minutes = Number(range[2] || 0);
+      if (hours <= 23 && minutes <= 59) {
+        start = { hours, minutes, text: `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}` };
+      }
+    }
+  }
+
+  return { door, start };
 }
 
 export function parseEventDate(name) {
