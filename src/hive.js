@@ -205,19 +205,20 @@ export async function hiveRequest(
   const accessToken =
     await getAccessToken();
 
-  // Safe logging: guard against circular structures.
-  try {
-    console.log(
-      'HIVE OUTGOING ' + path + ':',
-      JSON.stringify(body, null, 2)
-    );
-  } catch {
-    console.log(
-      'HIVE OUTGOING ' +
-        path +
-        ': <unserializable payload>'
-    );
-  }
+  // Never write customer PII or full order payloads to application logs.
+  // Log only operational metadata needed for troubleshooting.
+  const bodySummary = (() => {
+    if (!body || typeof body !== 'object') return { payload: 'none' };
+    const rows = Array.isArray(body.events) ? body.events
+      : Array.isArray(body.orders) ? body.orders : [];
+    return {
+      collection: Array.isArray(body.events) ? 'events'
+        : Array.isArray(body.orders) ? 'orders' : 'other',
+      count: rows.length,
+      ids_present: rows.filter(row => Boolean(row?.event_id || row?.order_id)).length,
+    };
+  })();
+  console.log('HIVE OUTGOING ' + path + ':', JSON.stringify(bodySummary));
 
     const res = await schedule(() => fetch(
     `${HIVE_API_BASE}${path}`,
