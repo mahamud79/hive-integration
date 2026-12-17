@@ -16,9 +16,10 @@
     "test:event": "node --env-file=.env src/push-event.js",
     "test:order": "node --env-file=.env src/push-order.js",
     "replay": "node --env-file=.env src/replay.js",
-    "test": "node tools/test-showtimes.js && node tools/test-event-time.js && node tools/test-order-reconciliation.js && node tools/test-security-config.js",
+    "test": "node tools/test-showtimes.js && node tools/test-event-time.js && node tools/test-order-reconciliation.js && node tools/test-security-config.js && npm run test:queue",
     "test:showtimes": "node tools/test-showtimes.js",
     "test:event-time": "node tools/test-event-time.js",
-    "test:orders": "node tools/test-order-reconciliation.js"
+    "test:orders": "node tools/test-order-reconciliation.js",
+    "test:queue": "node --test tools/test-queue.js tools/test-queue-store.js tools/test-queue-worker.js"
   }
 }

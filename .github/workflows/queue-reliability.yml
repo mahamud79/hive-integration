@@ -1,0 +1,52 @@
+﻿name: Queue Reliability Tests
+
+on:
+  push:
+    branches:
+      - feature/queue-reliability-tests
+
+permissions:
+  contents: read
+
+jobs:
+  redis-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Start isolated Redis
+        run: |
+          docker run --rm -d \
+            --name hive-queue-redis-test \
+            --network none \
+            --label hive.queue.integration-test=true \
+            redis:7.4
+
+          for i in $(seq 1 30); do
+            if docker exec hive-queue-redis-test redis-cli PING | grep -qx PONG; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Run regression tests
+        run: npm test
+
+      - name: Run real Redis tests
+        run: node --test tools/test-queue-redis.js
+
+      - name: Cleanup Redis
+        if: always()
+        run: docker rm -f hive-queue-redis-test || true
