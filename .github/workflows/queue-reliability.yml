@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - feature/queue-reliability-tests
+      - feature/order-validation-regression-tests
+
+  pull_request:
+    branches:
+      - main
 
 permissions:
   contents: read
