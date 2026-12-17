@@ -25,6 +25,7 @@ async function redisCommand(command) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(command),
+    signal: AbortSignal.timeout(15000),
   });
   const text = await res.text();
   if (!res.ok) throw new Error('Token store (Redis) error ' + res.status + ': ' + text);

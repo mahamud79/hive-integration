@@ -1,27 +1,21 @@
-// Durable Redis-backed queue for Hive writes.
-//
-// Why: Hive rate-limits (429) and the browser request that carried the
-// payload is usually gone by the time we could retry inline. Jobs live in
-// Redis, so a restart or a deploy cannot lose a paid order.
-
+// Durable, at-least-once Redis-backed queue. Acknowledgement means Hive
+// accepted the request, not that downstream processing has completed.
 import { randomUUID } from 'node:crypto';
 import { pushEvents, pushOrders } from './hive.js';
+import { createQueueStore } from './queue-store.js';
 
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL;
 const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-
+export const queueEnabled = Boolean(REDIS_URL && REDIS_TOKEN);
 const QUEUE_KEY = process.env.HIVE_QUEUE_KEY || 'hive_queue';
-const DEAD_KEY = QUEUE_KEY + '_dead';
 const MAX_ATTEMPTS = Number(process.env.HIVE_MAX_ATTEMPTS || 8);
 const EVENT_TTL = Number(process.env.HIVE_EVENT_CACHE_TTL || 3600);
 const TICK_MS = Number(process.env.HIVE_WORKER_TICK_MS || 1000);
+const LEASE_MS = Number(process.env.HIVE_QUEUE_LEASE_MS || 120000);
+const DEPENDENCY_WAIT_MS = 60000;
 
-export const queueEnabled = Boolean(REDIS_URL && REDIS_TOKEN);
-
-// Only the specific event dependency error is recoverable here. An invalid
-// email or duplicate item ID must not turn into a repeatedly retried 422.
 export function isMissingEventError(err, job) {
-  if (err.status !== 422 || job.kind !== 'order' || !job.data?.event ||
+  if (err?.status !== 422 || job.kind !== 'order' || !job.data?.event ||
       job.data.event.event_id !== job.data.order?.event_id) return false;
   const errors = err.response?.orders;
   if (!errors || typeof errors !== 'object') return false;
@@ -37,204 +31,244 @@ export function isMissingEventError(err, job) {
 }
 
 async function redis(command) {
-  const res = await fetch(REDIS_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: 'Bearer ' + REDIS_TOKEN,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(command),
-  });
-
-  const text = await res.text();
-
-  if (!res.ok) {
-    throw new Error('Queue (Redis) error ' + res.status + ': ' + text);
+  try {
+    const res = await fetch(REDIS_URL, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + REDIS_TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(command),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error();
+    const out = await res.json();
+    if (!out || out.error || !Object.hasOwn(out, 'result')) throw new Error();
+    return out;
+  } catch {
+    // Raw Redis errors may contain order payloads or credentials.
+    throw new Error('Queue Redis request failed');
   }
-
-  return text ? JSON.parse(text) : {};
 }
 
-// True when we have NOT pushed this event recently, so repeated
-// begin_checkout fires don't re-push identical events all day.
-async function needsEventPush(eventId) {
-  const out = await redis(['GET', 'hive_event_sent:' + eventId]);
-
-  return out.result == null;
+const positive = (n, label, min = 1) => {
+  if (!Number.isSafeInteger(n) || n < min) throw new TypeError('Invalid ' + label);
+  return n;
+};
+const record = v => v && typeof v === 'object' && !Array.isArray(v);
+const id = v => (typeof v === 'string' && v.trim().length > 0) ||
+  (typeof v === 'number' && Number.isSafeInteger(v));
+function validJob(job) {
+  return record(job) && typeof job.id === 'string' && job.id.trim() &&
+    Number.isSafeInteger(job.attempts) && job.attempts >= 0 && record(job.data) &&
+    (job.kind === 'event' ? id(job.data.event_id) :
+      job.kind === 'order' && record(job.data.order) && id(job.data.order.order_id) &&
+      (job.data.event == null || (record(job.data.event) && id(job.data.event.event_id))));
 }
 
-// Only called after Hive has accepted the event.
-async function markEventSent(eventId) {
-  await redis([
-    'SET', 'hive_event_sent:' + eventId, '1', 'EX', String(EVENT_TTL),
-  ]);
+// Deliberately separate Hive failures from Redis/lease failures. A Redis
+// failure after an accepted API request must leave the claim recoverable.
+class HiveFailure extends Error {
+  constructor(cause, phase) { super('Hive delivery failed'); this.cause = cause; this.phase = phase; }
+}
+class LeaseLost extends Error {}
+
+export function retryDelay(err, attempts, now = Date.now(), random = Math.random) {
+  const header = err?.retryAfter;
+  const seconds = Number(header);
+  let delay = Math.min(1000 * 2 ** attempts, 300000);
+  if (header != null && String(header).trim() && Number.isFinite(seconds) && seconds >= 0) {
+    delay = seconds * 1000;
+  } else if (typeof header === 'string') {
+    const date = Date.parse(header);
+    if (Number.isFinite(date) && date > now) delay = date - now;
+  }
+  // Limit only pathological numeric values, not valid server-requested delays.
+  const rounded = Math.ceil(delay);
+  const jitter = Math.max(0, Math.min(499, Math.floor(random() * 500)));
+  return Number.isSafeInteger(rounded + jitter) ? rounded + jitter : 300000 + jitter;
 }
 
-async function deliver(job) {
-  if (job.kind === 'event') {
-    if (!(await needsEventPush(job.data.event_id))) {
-      console.log('SKIP event (already sent recently) ' + job.data.event_id);
+export function createQueueWorker({ store, redis, pushEvents, pushOrders,
+  maxAttempts = 8, eventTtl = 3600, leaseMs = 120000, now = Date.now,
+  random = Math.random, uuid = randomUUID, logger = console,
+  timers = { setInterval, clearInterval }, batchSize = 5 } = {}) {
+  positive(maxAttempts, 'maxAttempts'); positive(eventTtl, 'eventTtl');
+  positive(leaseMs, 'leaseMs', 300); positive(batchSize, 'batchSize');
+  if (!store || typeof redis !== 'function' || typeof pushEvents !== 'function' ||
+      typeof pushOrders !== 'function') throw new TypeError('Queue worker dependencies required');
+  async function cache(command) {
+    const out = await redis(command);
+    if (!out || out.error || !Object.hasOwn(out, 'result')) throw new Error('Queue cache request failed');
+    return out.result;
+  }
+  const cacheKey = eventId => 'hive_event_sent:' + eventId;
+  async function enqueue(kind, data) {
+    const timestamp = now();
+    const job = { id: uuid(), kind, data, attempts: 0, queued_at: new Date(timestamp).toISOString() };
+    if (!validJob(job)) throw new TypeError('Invalid queue job');
+    await store.enqueue(job, timestamp);
+    logger.log('QUEUED ' + kind);
+    return job.id;
+  }
+  async function queueDepth() {
+    const [pending, processing, dead] = await Promise.all([
+      cache(['ZCARD', store.keys.pending]), cache(['ZCARD', store.keys.processing]),
+      cache(['LLEN', store.keys.dead]),
+    ]);
+    return { pending: pending || 0, processing: processing || 0, dead: dead || 0 };
+  }
+  async function processClaim(claim) {
+    let job;
+    try { job = JSON.parse(claim.raw); } catch { /* quarantine below */ }
+    if (!validJob(job)) {
+      const moved = await store.quarantine(claim);
+      logger.warn(moved ? 'QUEUE MALFORMED member quarantined' : 'QUEUE MALFORMED claim no longer owned');
       return;
     }
-
-    await pushEvents([job.data]);
-    await markEventSent(job.data.event_id);
-    return;
-  }
-
-  // An order job carries both, and the event must land first.
-  const { event, order } = job.data;
-
-  if (event) {
-    if (job.force_event || await needsEventPush(event.event_id)) {
-      await pushEvents([event]);
-      await markEventSent(event.event_id);
+    let lost = false, stopped = false, renewal = null;
+    // Coalesce heartbeat and explicit ownership checks; stale owners cannot
+    // renew or finalize. If Redis is unavailable, fail closed for this claim.
+    function renew() {
+      if (lost || stopped) return Promise.resolve(false);
+      if (!renewal) {
+        renewal = Promise.resolve().then(() => store.renew(claim)).then(ok => {
+          if (!ok) lost = true;
+          return !lost;
+        }, () => { lost = true; return false; }).finally(() => { renewal = null; });
+      }
+      return renewal;
     }
-  }
-
-  await pushOrders([order]);
-}
-
-export async function enqueue(kind, data) {
-  const job = {
-    id: randomUUID(),
-    kind,
-    data,
-    attempts: 0,
-    queued_at: new Date().toISOString(),
-  };
-
-  await redis([
-    'ZADD', QUEUE_KEY, String(Date.now()), JSON.stringify(job),
-  ]);
-
-  console.log('QUEUED ' + kind + ' ' + job.id);
-
-  return job.id;
-}
-
-async function requeue(job, err) {
-  const attempts = job.attempts + 1;
-  const label = job.kind + ' ' + job.id + ' (attempt ' + attempts + ')';
-
-  if (attempts >= MAX_ATTEMPTS) {
-    await redis([
-      'RPUSH', DEAD_KEY,
-      JSON.stringify({ ...job, attempts, last_error: err.message, response: err.response || null }),
-    ]);
-
-    console.error('DEAD LETTER ' + label + ': ' + err.message);
-    return;
-  }
-
-  const retryAfter = Number(err.retryAfter);
-
-  const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
-    ? retryAfter * 1000
-    : Math.min(1000 * Math.pow(2, attempts), 300000);
-
-  const jitter = Math.floor(Math.random() * 500);
-
-  await redis([
-    'ZADD', QUEUE_KEY, String(Date.now() + delayMs + jitter),
-    JSON.stringify({ ...job, attempts, last_error: err.message, response: err.response || null }),
-  ]);
-
-  console.warn(
-    'REQUEUED ' + label + ' in ' + (delayMs + jitter) + 'ms: ' + err.message
-  );
-}
-
-async function drainOnce() {
-  const out = await redis([
-    'ZRANGEBYSCORE', QUEUE_KEY, '-inf', String(Date.now()), 'LIMIT', '0', '5',
-  ]);
-
-  const members = out.result || [];
-
-  for (const member of members) {
-    // Claim the job. If ZREM returns 0 another tick already took it.
-    const claimed = await redis(['ZREM', QUEUE_KEY, member]);
-
-    if (!claimed.result) continue;
-
-    let job;
-
-    try {
-      job = JSON.parse(member);
-    } catch {
-      console.error('Dropping unparseable queue member');
-      continue;
+    async function ensureLease() { if (!(await renew())) throw new LeaseLost(); }
+    const heartbeat = timers.setInterval(() => { void renew(); }, Math.max(100, Math.floor(leaseMs / 3)));
+    heartbeat?.unref?.();
+    async function stopHeartbeat() {
+      stopped = true;
+      timers.clearInterval(heartbeat);
+      if (renewal) await renewal;
     }
-
+    async function hiveCall(fn, phase, data) {
+      await ensureLease();
+      try { await fn([data]); } catch (err) { throw new HiveFailure(err, phase); }
+      await ensureLease();
+    }
+    async function sendEvent(event, forced = false) {
+      if (forced || (await cache(['GET', cacheKey(event.event_id)])) == null) {
+        await hiveCall(pushEvents, 'event', event);
+        await cache(['SET', cacheKey(event.event_id), '1', 'EX', String(eventTtl)]);
+      }
+    }
     try {
-      await deliver(job);
-      console.log('DELIVERED ' + job.kind + ' ' + job.id);
+      let failure, deferred = false;
+      try {
+        if (job.kind === 'event') await sendEvent(job.data);
+        else {
+          if (job.data.event && job.force_event && !job.event_reasserted) {
+            // A dependency repair was requested. Acceptance is not proof of
+            // persistence: persist the phase and wait before the next order POST.
+            await sendEvent(job.data.event, true);
+            job = { ...job, force_event: false, event_reasserted: true };
+            deferred = true;
+          } else if (job.data.event && !job.event_reasserted && !job.missing_event_retries) {
+            await sendEvent(job.data.event);
+          }
+          // Dependency probes intentionally bypass the event cache, including
+          // expired cache entries. Only the explicit repair above resends it.
+          if (!deferred) await hiveCall(pushOrders, 'order', job.data.order);
+        }
+      } catch (err) {
+        if (!(err instanceof HiveFailure)) throw err;
+        failure = err;
+      }
+      // Refresh once more before stopping the heartbeat and finalizing.
+      await ensureLease();
+      await stopHeartbeat();
+      if (lost) throw new LeaseLost();
+      if (deferred) {
+        // An accepted repair is a phase transition, not a failed attempt.
+        // If the transition fails, the original receipt remains recoverable.
+        const moved = await store.retry(claim, job, DEPENDENCY_WAIT_MS);
+        logger.log(moved ? 'QUEUE event repair accepted; order deferred' : 'QUEUE DEFER claim no longer owned');
+        return;
+      }
+      if (!failure) {
+        const acked = await store.ack(claim);
+        logger.log(acked ? 'DELIVERED ' + job.kind : 'QUEUE ACK claim no longer owned');
+        return;
+      }
+      const err = failure.cause;
+      const status = Number.isInteger(err?.status) ? err.status : null;
+      const missing = failure.phase === 'order' && isMissingEventError(err, job);
+      const attempts = job.attempts + 1;
+      // Preserve raw API response in Redis for existing diagnostic/replay
+      // compatibility, never print it in logs. No historical records changed.
+      const updated = { ...job, attempts,
+        last_error: status ? 'Hive ' + failure.phase + ' failed (' + status + ')' : 'Hive ' + failure.phase + ' request failed',
+        response: err?.response ?? null };
+      if (missing) {
+        const prior = Number.isSafeInteger(job.missing_event_retries) && job.missing_event_retries > 0
+          ? job.missing_event_retries : 0;
+        updated.missing_event_retries = prior + 1;
+        // First miss: allow eventual consistency to resolve without another
+        // event write. Second miss: request one repair, then order-only probes.
+        updated.force_event = prior >= 1 && !job.event_reasserted;
+      }
+      const permanent = status >= 400 && status < 500 && status !== 429 && !missing;
+      if (permanent || attempts >= maxAttempts) {
+        const moved = await store.deadLetter(claim, updated);
+        logger.warn(moved ? 'DEAD LETTER ' + job.kind + ' attempt ' + attempts : 'QUEUE DEAD claim no longer owned');
+      } else {
+        const delay = missing ? DEPENDENCY_WAIT_MS + Math.max(0, Math.min(499, Math.floor(random() * 500))) :
+          retryDelay(err, attempts, now(), random);
+        const moved = await store.retry(claim, updated, delay);
+        logger.warn(moved ? 'REQUEUED ' + job.kind + ' attempt ' + attempts + ' delay ' + delay : 'QUEUE RETRY claim no longer owned');
+      }
     } catch (err) {
-      if (isMissingEventError(err, job)) {
-        // Recreate/reassert the dependency even if its recent-send cache is set.
-        // Existing attempt limits still apply. No historical dead jobs are read.
-        await requeue({ ...job, force_event: true }, {
-          ...err, message: err.message, retryAfter: 60,
-        });
-        continue;
-      }
-      // Validation problems will never succeed; don't retry them forever.
-      if (err.status && err.status >= 400 && err.status < 500 && err.status !== 429) {
-        await redis([
-          'RPUSH', DEAD_KEY,
-          JSON.stringify({ ...job, last_error: err.message, response: err.response || null }),
-        ]);
-
-        console.error(
-          'DEAD LETTER (permanent ' + err.status + ') ' + job.kind + ' ' + job.id
-        );
-
-        continue;
-      }
-
-      await requeue(job, err);
-    }
+      // Never delete or transition a claim after an ambiguous storage failure.
+      // The expired receipt will be recovered by a subsequent worker tick.
+      logger.warn(err instanceof LeaseLost ? 'QUEUE lease lost; recovery pending' : 'QUEUE processing interrupted; recovery pending');
+    } finally { await stopHeartbeat(); }
   }
-
-  return members.length;
+  let running = false;
+  async function drainOnce() {
+    if (running) return 0;
+    running = true;
+    try {
+      const recovered = await store.recoverExpired();
+      if (recovered) logger.warn('QUEUE recovered ' + recovered + ' expired claims');
+      let count = 0;
+      while (count < batchSize) {
+        const claim = await store.claim();
+        if (!claim) break;
+        count++;
+        await processClaim(claim);
+      }
+      return count;
+    } finally { running = false; }
+  }
+  return Object.freeze({ enqueue, drainOnce, queueDepth });
 }
 
+// Preserve the public API consumed by server.js; tests inject dependencies.
+let worker, timer;
+function getWorker() {
+  if (!queueEnabled) throw new Error('Queue disabled');
+  if (!worker) {
+    const store = createQueueStore({ redis, queueKey: QUEUE_KEY, leaseMs: LEASE_MS });
+    worker = createQueueWorker({ store, redis, pushEvents, pushOrders,
+      maxAttempts: MAX_ATTEMPTS, eventTtl: EVENT_TTL, leaseMs: LEASE_MS });
+  }
+  return worker;
+}
+export async function enqueue(kind, data) { return getWorker().enqueue(kind, data); }
+export async function queueDepth() { return queueEnabled ? getWorker().queueDepth() : null; }
 export function startWorker() {
   if (!queueEnabled) {
-    console.warn(
-      'Queue disabled: set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN. ' +
-      'Falling back to inline delivery (writes can be lost on 429).'
-    );
-
+    console.warn('Queue disabled: falling back to inline delivery; writes can be lost on 429.');
     return;
   }
-
-  let running = false;
-
-  setInterval(async () => {
-    if (running) return;
-    running = true;
-
-    try {
-      await drainOnce();
-    } catch (err) {
-      console.error('Queue worker error: ' + err.message);
-    } finally {
-      running = false;
-    }
+  if (timer) return;
+  const active = getWorker();
+  positive(TICK_MS, 'worker tick');
+  timer = setInterval(() => {
+    active.drainOnce().catch(() => console.error('Queue worker error; will retry next tick'));
   }, TICK_MS);
-
   console.log('Hive queue worker started (tick ' + TICK_MS + 'ms)');
-}
-
-export async function queueDepth() {
-  if (!queueEnabled) return null;
-
-  const [pending, dead] = await Promise.all([
-    redis(['ZCARD', QUEUE_KEY]),
-    redis(['LLEN', DEAD_KEY]),
-  ]);
-
-  return { pending: pending.result || 0, dead: dead.result || 0 };
 }
