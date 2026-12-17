@@ -61,7 +61,7 @@ before(async () => {
   assert.equal(info.HostConfig.NetworkMode, 'none', 'Test Redis must be isolated');
   assert.equal(info.State.Running, true, 'Test container is not running');
   assert.equal(await call('PING'), 'PONG');
-  const version = await call('INFO', 'server');
+  const version = await docker(['exec', container, 'redis-cli', '--raw', '-e', 'INFO', 'server']);
   assert.match(version, /redis_version:7\.4\./);
 });
 
