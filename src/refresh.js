@@ -22,6 +22,7 @@ export async function refreshTokens() {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
+    signal: AbortSignal.timeout(30000),
   });
 
   const text = await res.text();
