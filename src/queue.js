@@ -150,9 +150,20 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
       await ensureLease();
     }
     async function sendEvent(event, forced = false) {
-      if (forced || (await cache(['GET', cacheKey(event.event_id)])) == null) {
+      const key = cacheKey(event.event_id);
+
+      const hasImage = [event.thumbnail_url, event.image_url]
+        .some(value => typeof value === 'string' && value.trim());
+
+      const marker = hasImage ? 'image-present:v1' : '1';
+      const previous = forced ? null : await cache(['GET', key]);
+
+      // Allow artwork enrichment even when the event was recently sent.
+      // Legacy cache markers are treated as unknown artwork status.
+      if (forced || previous == null ||
+          (hasImage && previous !== marker)) {
         await hiveCall(pushEvents, 'event', event);
-        await cache(['SET', cacheKey(event.event_id), '1', 'EX', String(eventTtl)]);
+        await cache(['SET', key, marker, 'EX', String(eventTtl)]);
       }
     }
     try {

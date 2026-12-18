@@ -237,3 +237,279 @@ test('failed retry transition preserves claim for recovery',async()=>{
   f.failWith(null);f.advance(300);assert.equal(await f.make().recoverExpired(),1);
   assert.equal(f.pending()[0].job.attempts,0);
 });
+
+
+// ===== IMAGE CACHE REGRESSION V1 =====
+
+import { test as imageCacheTest } from 'node:test';
+import imageAssert from 'node:assert/strict';
+import {
+  createQueueWorker as createImageCacheWorker
+} from '../src/queue.js';
+
+function imageCacheFixture() {
+  const pending = [];
+  const cache = new Map();
+  const events = [];
+  const orders = [];
+  const warnings = [];
+
+  let clock = 1700000000000;
+  let acknowledged = 0;
+
+  const ttl = 3600;
+  const eventId = 'synthetic-image-cache-event';
+  const cacheKey = 'hive_event_sent:' + eventId;
+
+  const baseEvent = {
+    event_id: eventId,
+    name: 'Synthetic Event',
+    start_at: '2027-01-20T19:30:00',
+    timezone: 'Europe/London',
+    event_url: 'https://example.com/event'
+  };
+
+  const image = 'https://example.com/artwork.jpg';
+
+  const store = {
+    async enqueue(job) {
+      pending.push({ raw: JSON.stringify(job) });
+    },
+    async recoverExpired() {
+      return 0;
+    },
+    async claim() {
+      return pending.shift() ?? null;
+    },
+    async renew() {
+      return true;
+    },
+    async ack() {
+      acknowledged++;
+      return true;
+    }
+  };
+
+  const redis = async ([command, key, value, mode, seconds]) => {
+    if (command === 'GET') {
+      const entry = cache.get(key);
+
+      if (!entry || entry.expiresAt <= clock) {
+        cache.delete(key);
+        return { result: null };
+      }
+
+      return { result: entry.value };
+    }
+
+    if (command === 'SET') {
+      imageAssert.equal(mode, 'EX');
+      imageAssert.equal(Number(seconds), ttl);
+
+      cache.set(key, {
+        value,
+        expiresAt: clock + Number(seconds) * 1000
+      });
+
+      return { result: 'OK' };
+    }
+
+    throw new Error('Unexpected mock Redis command');
+  };
+
+  const worker = createImageCacheWorker({
+    store,
+    redis,
+    eventTtl: ttl,
+    now: () => clock,
+
+    pushEvents: async rows => {
+      events.push(...structuredClone(rows));
+    },
+
+    pushOrders: async rows => {
+      orders.push(...structuredClone(rows));
+    },
+
+    logger: {
+      log() {},
+      warn(message) {
+        warnings.push(message);
+      }
+    }
+  });
+
+  async function submit(extra = {}) {
+    const before = acknowledged;
+
+    await worker.enqueue('event', {
+      ...baseEvent,
+      ...extra
+    });
+
+    imageAssert.equal(await worker.drainOnce(), 1);
+    imageAssert.equal(acknowledged, before + 1);
+    imageAssert.equal(warnings.length, 0);
+  }
+
+  async function submitOrder(extra = {}) {
+    const before = acknowledged;
+
+    await worker.enqueue('order', {
+      event: { ...baseEvent, ...extra },
+      order: {
+        order_id: 'SYNTHETIC-ORDER-001',
+        event_id: eventId,
+        status: 'completed'
+      }
+    });
+
+    imageAssert.equal(await worker.drainOnce(), 1);
+    imageAssert.equal(acknowledged, before + 1);
+    imageAssert.equal(warnings.length, 0);
+  }
+
+  return {
+    image,
+    events,
+    orders,
+    submit,
+    submitOrder,
+
+    marker() {
+      return cache.get(cacheKey)?.value;
+    },
+
+    seedLegacyMarker() {
+      cache.set(cacheKey, {
+        value: '1',
+        expiresAt: clock + ttl * 1000
+      });
+    },
+
+    expireCache() {
+      clock += ttl * 1000 + 1;
+    }
+  };
+}
+
+imageCacheTest(
+  'image cache: missing artwork can be enriched',
+  async () => {
+    const f = imageCacheFixture();
+
+    await f.submit();
+
+    imageAssert.equal(f.events.length, 1);
+    imageAssert.equal(f.marker(), '1');
+
+    await f.submit({ thumbnail_url: f.image });
+
+    imageAssert.equal(f.events.length, 2);
+    imageAssert.equal(f.events[1].thumbnail_url, f.image);
+    imageAssert.equal(f.marker(), 'image-present:v1');
+  }
+);
+
+imageCacheTest(
+  'image cache: repeated artwork is deduplicated',
+  async () => {
+    const f = imageCacheFixture();
+
+    await f.submit({ thumbnail_url: f.image });
+    await f.submit({ thumbnail_url: f.image });
+
+    imageAssert.equal(f.events.length, 1);
+  }
+);
+
+imageCacheTest(
+  'image cache: image-less request does not replace cached artwork',
+  async () => {
+    const f = imageCacheFixture();
+
+    await f.submit({ thumbnail_url: f.image });
+    await f.submit();
+
+    imageAssert.equal(f.events.length, 1);
+    imageAssert.equal(f.marker(), 'image-present:v1');
+  }
+);
+
+imageCacheTest(
+  'image cache: legacy marker allows artwork enrichment',
+  async () => {
+    const f = imageCacheFixture();
+
+    f.seedLegacyMarker();
+
+    await f.submit({ thumbnail_url: f.image });
+
+    imageAssert.equal(f.events.length, 1);
+    imageAssert.equal(f.marker(), 'image-present:v1');
+  }
+);
+
+imageCacheTest(
+  'image cache: legacy image_url is recognized',
+  async () => {
+    const f = imageCacheFixture();
+
+    await f.submit();
+    await f.submit({ image_url: f.image });
+
+    imageAssert.equal(f.events.length, 2);
+    imageAssert.equal(f.marker(), 'image-present:v1');
+  }
+);
+
+imageCacheTest(
+  'image cache: expired cache permits event submission',
+  async () => {
+    const f = imageCacheFixture();
+
+    await f.submit({ thumbnail_url: f.image });
+
+    f.expireCache();
+
+    await f.submit({ thumbnail_url: f.image });
+
+    imageAssert.equal(f.events.length, 2);
+  }
+);
+
+imageCacheTest(
+  'image cache: changed artwork URL remains deduplicated within TTL',
+  async () => {
+    const f = imageCacheFixture();
+
+    await f.submit({ thumbnail_url: f.image });
+
+    await f.submit({
+      thumbnail_url: 'https://example.com/artwork-v2.jpg'
+    });
+
+    imageAssert.equal(f.events.length, 1);
+  }
+);
+
+imageCacheTest(
+  'image cache: order job enriches artwork and submits order',
+  async () => {
+    const f = imageCacheFixture();
+
+    await f.submit();
+
+    await f.submitOrder({
+      thumbnail_url: f.image
+    });
+
+    imageAssert.equal(f.events.length, 2);
+    imageAssert.equal(f.events[1].thumbnail_url, f.image);
+    imageAssert.equal(f.orders.length, 1);
+    imageAssert.equal(
+      f.orders[0].order_id,
+      'SYNTHETIC-ORDER-001'
+    );
+  }
+);
