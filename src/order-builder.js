@@ -3,6 +3,7 @@
 
 import { buildEventId, buildOccurrenceId } from './event-id.js';
 import { resolveEventStartAt } from './event-time.js';
+import { domainToASCII } from 'node:url';
 
 function isNonEmpty(v) {
   return typeof v === 'string' && v.trim().length > 0;
@@ -519,17 +520,57 @@ export function buildOrderPayload(input) {
     order.value = orderTotal;
   }
 
-  if (isNonEmpty(user.email)) {
-    const cleanEmail =
-      user.email.trim().toLowerCase();
+  if (
+    user.email !== undefined &&
+    user.email !== null &&
+    typeof user.email !== 'string'
+  ) {
+    throw new ValidationError('user.email must be a string');
+  }
 
-    /*
-     * Hive batches are all-or-nothing, so one malformed address
-     * (the PP7-RWLH 422) can reject every order sent with it.
-     */
+  if (isNonEmpty(user.email)) {
+    const rawEmail = user.email.trim();
+    const atIndex = rawEmail.indexOf('@');
+
     if (
-      !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail) ||
-      cleanEmail.endsWith('.') || cleanEmail.includes('..')
+      atIndex <= 0 ||
+      atIndex !== rawEmail.lastIndexOf('@') ||
+      atIndex === rawEmail.length - 1
+    ) {
+      throw new ValidationError('user.email is not a valid email address');
+    }
+
+    const localPart = rawEmail.slice(0, atIndex);
+    const rawDomain = rawEmail.slice(atIndex + 1);
+    const asciiDomain = domainToASCII(rawDomain).toLowerCase();
+
+    const localPartValid =
+      localPart.length <= 64 &&
+      /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/.test(localPart);
+
+    const labels = asciiDomain.split('.');
+    const domainLabelsValid =
+      asciiDomain.length <= 253 &&
+      labels.length >= 2 &&
+      labels.every(label =>
+        label.length >= 1 &&
+        label.length <= 63 &&
+        /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label)
+      );
+
+    const tld = labels[labels.length - 1] || '';
+
+    const tldValid =
+      /^[A-Za-z]{2,63}$/.test(tld) ||
+      /^xn--[A-Za-z0-9-]{2,59}$/i.test(tld);
+
+    const cleanEmail = `${localPart.toLowerCase()}@${asciiDomain}`;
+
+    if (
+      !localPartValid ||
+      !domainLabelsValid ||
+      !tldValid ||
+      cleanEmail.length > 254
     ) {
       throw new ValidationError(
         'user.email is not a valid email address'
@@ -538,6 +579,7 @@ export function buildOrderPayload(input) {
 
     order.user.email = cleanEmail;
   }
+
 
   if (
     isNonEmpty(user.phone_number)

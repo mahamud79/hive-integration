@@ -195,3 +195,53 @@ test('preserves distinct ticket item IDs', () => {
     ['tier-a', 'tier-b']
   );
 });
+
+
+
+test('rejects invalid TLDs and malformed domains', () => {
+  const invalidEmails = [
+    'customer@example.c0m',
+    'customer@example.c-m',
+    'customer@example.x',
+    'customer@example;com',
+    'customer@-example.com',
+    'customer@example-.com',
+    'customer@exam_ple.com',
+    'cüstomer@example.com',
+  ];
+
+  for (const email of invalidEmails) {
+    assert.throws(
+      () => build({ user: { email } }),
+      ValidationError,
+      `Expected rejection for ${email}`
+    );
+  }
+});
+
+test('converts internationalized domains to ASCII punycode', () => {
+  const order = build({
+    user: { email: 'Customer@bücher.de' },
+  });
+
+  assert.equal(
+    order.user.email,
+    'customer@xn--bcher-kva.de'
+  );
+});
+
+test('rejects non-string email values', () => {
+  const invalidValues = [123, false, {}, []];
+
+  for (const email of invalidValues) {
+    assert.throws(
+      () => build({
+        user: {
+          email,
+          phone_number: '+1 604 555 0100',
+        },
+      }),
+      /user\.email must be a string/
+    );
+  }
+});
