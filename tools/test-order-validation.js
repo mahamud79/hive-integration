@@ -208,6 +208,12 @@ test('rejects invalid TLDs and malformed domains', () => {
     'customer@example-.com',
     'customer@exam_ple.com',
     'cüstomer@example.com',
+    'customer|tag@example.com',
+    'customer@;uc.edu',
+    'café@example.com',
+    'customer@domain.c0m',
+    'customer@domain.c',
+
   ];
 
   for (const email of invalidEmails) {

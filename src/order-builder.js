@@ -546,7 +546,7 @@ export function buildOrderPayload(input) {
 
     const localPartValid =
       localPart.length <= 64 &&
-      /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/.test(localPart);
+      /^[A-Za-z0-9!#$%&'*+/=?^_`{}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{}~-]+)*$/.test(localPart);
 
     const labels = asciiDomain.split('.');
     const domainLabelsValid =
