@@ -542,6 +542,20 @@ export function buildOrderPayload(input) {
 
     const localPart = rawEmail.slice(0, atIndex);
     const rawDomain = rawEmail.slice(atIndex + 1);
+
+    // Reject malformed domains before WHATWG URL normalization.
+    const invalidAsciiDomain = [...rawDomain].some(char =>
+      char.codePointAt(0) < 128 &&
+      !/^[A-Za-z0-9.-]$/.test(char)
+    );
+
+    if (
+      invalidAsciiDomain ||
+      /[\p{White_Space}\p{C}\p{Default_Ignorable_Code_Point}]/u.test(rawDomain)
+    ) {
+      throw new ValidationError('user.email is not a valid email address');
+    }
+
     const asciiDomain = domainToASCII(rawDomain).toLowerCase();
 
     const localPartValid =
