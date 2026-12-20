@@ -1,99 +1,748 @@
 <!--
-  GTM Custom HTML tag:  "Hive - Placed Order (API)"
-  Replaces the old SDK "Hive - placed order" tag.
+  GTM Custom HTML tag: Hive - Placed Order (API)
 
-  Upgrades the abandoned-cart order to a completed purchase, reusing the SAME order_id
-  and event (so the event_id matches and Hive upserts instead of duplicating).
+  Trigger:
+  Custom Event = purchase
 
-  Trigger: the purchase event / order confirmation page.
-  IMPORTANT: set COLLECTOR_URL to the same value as the checkout-started tag.
+  Purpose:
+  Update the existing checkout order from "started" to "completed"
+  using the same Easol sale_ref/order_id.
+
+  Revision notes:
+  1. Adds payload.currency (purchase dataLayer -> hive_currency
+     stored at checkout -> <meta name="currency"> fallback).
+  2. cleanup() now clears hive_currency.
 -->
 <script>
 (function () {
-  var COLLECTOR_URL = 'https://hive-collector.onrender.com';
-  var ENDPOINT = COLLECTOR_URL + '/collect/order';
+  'use strict';
 
-  function load(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
-  function val(sel) { var el = document.querySelector(sel); return el ? (el.value || '').trim() : ''; }
-
-  var orderId = load('hive_order_id') || ('order_' + Date.now());
-
-  // Purchase ecommerce from the dataLayer.
-  var dl = window.dataLayer || [];
-  var ec = null;
-  for (var i = dl.length - 1; i >= 0; i--) {
-    if (dl[i] && dl[i].event === 'purchase' && dl[i].ecommerce) { ec = dl[i].ecommerce; break; }
+  // Local console diagnostics only. No telemetry or raw customer data.
+  function diagnostic(code, status, requestId, summary) {
+    var record = { tag: 'purchase', code: code };
+    if (typeof status === 'number' && status % 1 === 0 && status >= 100 && status <= 599) record.http_status = status;
+    if (typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) record.request_id = requestId;
+    if (summary) {
+      record.order_id_present = !!summary.order_id;
+      record.email_present = !!(summary.user && summary.user.email);
+      record.event_id_present = !!(summary.event && summary.event.event_id);
+      record.thumbnail_present = !!(summary.event && summary.event.thumbnail_url);
+      record.item_lines = Array.isArray(summary.items) ? summary.items.length : 0;
+    }
+    try { console.log('HIVE_BROWSER_DIAGNOSTIC ' + JSON.stringify(record)); } catch (e) {}
   }
-  if (!ec) return;
 
-  var items = (ec.items && ec.items.length) ? ec.items : [{}];
+  function responseRequestId(body) {
+    return body && typeof body === 'object' ? body.request_id : undefined;
+  }
+
+
+  var ENDPOINT =
+    'https://hive-collector.onrender.com/collect/order';
+
+  function clean(value) {
+    return value === null || value === undefined
+      ? ''
+      : String(value).trim();
+  }
+
+  // Per-booking snapshot, scoped to this tab and origin. Never trust legacy
+  // shared checkout keys as proof of a purchase's customer or event.
+  var CHECKOUT_TTL_MS = 6 * 60 * 60 * 1000;
+
+  function checkoutKey(orderId) {
+    return 'hive_checkout_v2:' + encodeURIComponent(orderId);
+  }
+
+  function sessionGet(key) {
+    try { return sessionStorage.getItem(key) || ''; }
+    catch (e) { return ''; }
+  }
+
+  function readCheckout(orderId) {
+    if (!orderId) return null;
+    var key = checkoutKey(orderId);
+    var raw = sessionGet(key);
+    try {
+      var data = JSON.parse(raw);
+      var age = Date.now() - data.saved_at;
+      if (data.version !== 2 || data.hive_order_id !== orderId ||
+          typeof data.saved_at !== 'number' || !isFinite(age) ||
+          age < 0 || age > CHECKOUT_TTL_MS) {
+        try { sessionStorage.removeItem(key); } catch (e) {}
+        return null;
+      }
+      return { key: key, raw: raw, data: data };
+    } catch (e) { return null; }
+  }
+
+  function parseJson(value) {
+    try {
+      return value ? JSON.parse(value) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function first(values) {
+    for (var i = 0; i < values.length; i++) {
+      var value = clean(values[i]);
+
+      if (value) {
+        return value;
+      }
+    }
+
+    return '';
+  }
+
+  function inputValue(selector) {
+    var element = document.querySelector(selector);
+
+    return element ? clean(element.value) : '';
+  }
+
+  /*
+   * EDIT 1
+   *
+   * Same currency resolution as the checkout tag. The value
+   * stored at checkout is the most reliable source because the
+   * confirmation page may not re-expose it.
+   */
+  function resolveCurrency(sources) {
+    var metaValue = '';
+
+    try {
+      var meta =
+        document.querySelector('meta[name="currency"]');
+
+      metaValue = meta ? meta.content : '';
+    } catch (e) {}
+
+    var candidate = first(sources.concat([metaValue]));
+
+    return /^[A-Za-z]{3}$/.test(candidate)
+      ? candidate.toUpperCase()
+      : '';
+  }
+
+  function findPurchaseEntry() {
+    var dataLayer = window.dataLayer || [];
+
+    for (var i = dataLayer.length - 1; i >= 0; i--) {
+      var entry = dataLayer[i];
+
+      if (
+        entry &&
+        entry.event === 'purchase' &&
+        entry.ecommerce
+      ) {
+        return entry;
+      }
+    }
+
+    return null;
+  }
+
+  function isHttpUrl(value) {
+    try {
+      var parsed = new URL(value);
+
+      return (
+        parsed.protocol === 'http:' ||
+        parsed.protocol === 'https:'
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Artwork is optional. Validate URL syntax, not remote availability.
+  function validThumbnail(value) {
+    if (typeof value !== 'string') return '';
+    var text = value.trim();
+    if (!/^https?:\/\//i.test(text)) return '';
+    try {
+      var parsed = new URL(text);
+      if (!parsed.hostname || parsed.username || parsed.password) return '';
+      return isHttpUrl(text) ? text : '';
+    } catch (e) { return ''; }
+  }
+
+  // Validate source wall-clock components without using the browser's timezone.
+  function isCalendarDate(value) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!m) return false;
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    var leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    var days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return y >= 1 && mo >= 1 && mo <= 12 && d >= 1 && d <= days[mo - 1];
+  }
+
+  function isIsoDateTime(value) {
+    var text = clean(value);
+    var m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
+    if (!m || !isCalendarDate(m[1]) || Number(m[2]) > 23 ||
+        Number(m[3]) > 59 || Number(m[4] || 0) > 59) return false;
+    if (m[6] && m[6] !== 'Z') {
+      var offset = m[6].replace(':', '');
+      if (Number(offset.slice(1, 3)) > 23 || Number(offset.slice(3)) > 59) return false;
+    }
+    return true;
+  }
+
+  // Same source-only start-time resolver in checkout and purchase tags.
+  // Preserve explicit offsets and local wall time; do not assume UTC or
+  // convert using the visitor's timezone. Venue timezone semantics need QA.
+  function extractStartTimeFromName(name) {
+    var pattern = /\bstarts?(?:\s+times?)?\s*[-–—:]*\s*(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*([ap])\.?\s*m\.?/ig;
+    var text = clean(name), match, found = '';
+    while ((match = pattern.exec(text))) {
+      var hour = Number(match[1]), minute = Number(match[2] || 0);
+      if (hour < 1 || hour > 12 || minute > 59) return '';
+      hour = hour % 12 + (match[3].toLowerCase() === 'p' ? 12 : 0);
+      var value = ('0' + hour).slice(-2) + ':' + ('0' + minute).slice(-2) + ':00';
+      if (found && found !== value) return '';
+      found = value;
+    }
+    return found;
+  }
+
+  function resolveStartAt(item) {
+    item = item || {};
+    var completeCandidates = [item.start_at, item.event_start_at,
+      item.item_start_at, item.item_datetime, item.event_datetime,
+      item.datetime, item.item_date, item.event_date, item.date];
+    for (var i = 0; i < completeCandidates.length; i++) {
+      var complete = clean(completeCandidates[i]);
+      if (isIsoDateTime(complete)) return complete;
+    }
+    var date = first([item.item_date, item.event_date, item.date]);
+    if (!isCalendarDate(date)) return '';
+    var time = first([item.item_time, item.event_time, item.start_time, item.time]);
+    if (time) {
+      var m = /^(\d{2}:\d{2})(?::(\d{2})(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(time);
+      if (!m) return '';
+      var combined = date + 'T' + m[1] + ':' + (m[2] || '00') + (m[3] || '') + (m[4] || '');
+      return isIsoDateTime(combined) ? combined : '';
+    }
+    var labelTime = extractStartTimeFromName(first([item.item_name, item.event_name, item.name]));
+    var result = labelTime ? date + 'T' + labelTime : '';
+    return isIsoDateTime(result) ? result : '';
+  }
+
+  function numberOrZero(value) {
+    var number = Number(value);
+
+    return isFinite(number) ? number : 0;
+  }
+
+  function positiveQuantity(value) {
+    var number = Number(value);
+
+    return (isFinite(number) && number > 0) ? number : 1;
+  }
+
+  /*
+   * Prefer the event saved by the Checkout Started API tag.
+   * Fill missing values only from the purchase ecommerce item.
+   */
+  function buildEvent(storedEvent, item) {
+    storedEvent =
+      storedEvent && typeof storedEvent === 'object'
+        ? storedEvent
+        : {};
+
+    item = item || {};
+
+    var event = {
+      event_id: first([
+        storedEvent.event_id,
+        storedEvent.id,
+        item.ticketed_event_id,
+        item.event_id,
+        item.item_id
+      ]),
+
+      name: first([
+        storedEvent.name,
+        item.event_name,
+        item.item_name
+      ]),
+
+      start_at: first([
+        storedEvent.start_at,
+        storedEvent.start_time,
+        resolveStartAt(item)
+      ]),
+
+      event_url: first([
+        storedEvent.event_url,
+        storedEvent.url,
+        item.event_url,
+        item.item_url,
+        item.url
+      ])
+    };
+
+    var endAt = first([
+      storedEvent.end_at,
+      item.end_at,
+      item.event_end_at,
+      item.item_end_at
+    ]);
+
+    var timezone = first([
+      storedEvent.timezone,
+      item.timezone,
+      item.event_timezone,
+      item.item_timezone,
+      ecommerce.timezone,
+      purchaseEntry.timezone
+    ]);
+
+    var imageCandidates = [
+      storedEvent.thumbnail_url,
+      storedEvent.image_url,
+      item.image_url,
+      item.item_image,
+      item.thumbnail_url,
+      item.thumbnail,
+      item.image
+    ];
+    var thumbnailUrl = '';
+    for (var i = 0; i < imageCandidates.length; i++) {
+      var candidate = imageCandidates[i];
+      if (candidate === undefined || candidate === null || candidate === '') continue;
+      thumbnailUrl = validThumbnail(candidate);
+      if (thumbnailUrl) break;
+      diagnostic('THUMBNAIL_INVALID_OMITTED');
+    }
+
+    if (endAt) {
+      event.end_at = endAt;
+    }
+
+    if (timezone) {
+      event.timezone = timezone;
+    }
+
+    if (thumbnailUrl) {
+      event.thumbnail_url = thumbnailUrl;
+    }
+
+    if (storedEvent.venue) {
+      event.venue = storedEvent.venue;
+    }
+
+    if (storedEvent.tiers) {
+      event.tiers = storedEvent.tiers;
+    }
+
+    return event;
+  }
+
+  function validateEvent(event) {
+    if (!clean(event.event_id)) {
+      diagnostic('EVENT_ID_MISSING');
+
+      return false;
+    }
+
+    if (!clean(event.name)) {
+      diagnostic('EVENT_NAME_MISSING');
+
+      return false;
+    }
+
+    if (!isIsoDateTime(event.start_at)) {
+      diagnostic('EVENT_START_INVALID');
+
+      return false;
+    }
+
+    if (
+      !isHttpUrl(event.event_url) ||
+      /\/experiences\/?$/i.test(event.event_url)
+    ) {
+      diagnostic('EVENT_URL_INVALID');
+
+      return false;
+    }
+
+    return true;
+  }
+
+  function slotFromUrl(value) {
+    try { return clean(new URL(value).searchParams.get('slot_id')); }
+    catch (e) { return ''; }
+  }
+
+  // A shared product ID does not identify a particular show occurrence.
+  // Compare source-provided occurrence data when both sides have it.
+  function eventConflicts(stored, item) {
+    if (!stored || typeof stored !== 'object') return false;
+    var sourceId = first([item.ticketed_event_id, item.event_id]);
+    var cachedId = first([stored.event_id, stored.id]);
+    if (sourceId && cachedId && sourceId !== cachedId) return true;
+    var sourceZone = first([item.timezone, item.event_timezone, item.item_timezone,
+      ecommerce.timezone, purchaseEntry.timezone]);
+    var cachedZone = clean(stored.timezone);
+    if (sourceZone && cachedZone && sourceZone !== cachedZone) return true;
+
+    var sourceUrl = first([item.event_url, item.item_url, item.url]);
+    var sourceSlot = first([item.slot_id, slotFromUrl(sourceUrl)]);
+    var cachedSlot = slotFromUrl(first([stored.event_url, stored.url]));
+    if (sourceSlot && cachedSlot && sourceSlot !== cachedSlot) return true;
+
+    var sourceStart = resolveStartAt(item);
+    var cachedStart = first([stored.start_at, stored.start_time]);
+    if (isIsoDateTime(sourceStart) && isIsoDateTime(cachedStart)) {
+      var offset = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+      if (offset.test(sourceStart) && offset.test(cachedStart)) {
+        if (Date.parse(sourceStart) !== Date.parse(cachedStart)) return true;
+      } else {
+        // Compare wall-clock fields only, never Date.parse() local time.
+        // Missing offset is not proof of a different event timezone.
+        var wall = function (value) {
+          var text = value.replace(/(?:Z|[+-]\d{2}:?\d{2})$/i, '');
+          return text.length === 16 ? text + ':00' : text;
+        };
+        if (wall(sourceStart) !== wall(cachedStart)) return true;
+      }
+    }
+    var sourceDate = first([item.item_date, item.event_date, item.date]);
+    if (!sourceStart && isCalendarDate(sourceDate) &&
+        isIsoDateTime(cachedStart) && sourceDate !== cachedStart.slice(0, 10)) {
+      return true;
+    }
+    return false;
+  }
+
+  function cleanup(record, eligible) {
+    // Delete only the exact snapshot accepted for this booking.
+    if (!eligible || !record) return;
+    try {
+      if (sessionGet(record.key) === record.raw) sessionStorage.removeItem(record.key);
+    } catch (e) {}
+  }
+
+  /*
+   * STEP 1: Find the GTM purchase ecommerce event.
+   */
+  var purchaseEntry = findPurchaseEntry();
+
+  if (!purchaseEntry) {
+    diagnostic('PURCHASE_ENTRY_MISSING');
+
+    return;
+  }
+
+  diagnostic('PURCHASE_DETECTED');
+  var ecommerce = purchaseEntry.ecommerce || {};
+
+  var items =
+    Array.isArray(ecommerce.items) && ecommerce.items.length
+      ? ecommerce.items
+      : Array.isArray(ecommerce.products) && ecommerce.products.length
+        ? ecommerce.products
+        : [];
+
   var firstItem = items[0] || {};
 
-  // Prefer the event captured at checkout (guarantees identical event_id); else rebuild.
-  var event;
-  try { event = JSON.parse(load('hive_event')); } catch (e) { event = null; }
-  if (!event) {
-    var date = firstItem.item_date || '';
-    var time = firstItem.item_time || '18:00:00';
-    var country = firstItem.item_brand ? String(firstItem.item_brand).replace('Bingo Loco ', '').trim() : '';
-    var isUuid = function (v) {
-      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v || '');
-    };
-    event = {
-      name: firstItem.item_name || document.title,
-      start_at: date ? (date + 'T' + time + 'Z') : new Date().toISOString(),
-      end_at: date ? (date + 'T23:00:00Z') : undefined,
-      url: location.href,
-      venue: {
-        name: (firstItem.item_name ? String(firstItem.item_name).split(' - ')[0] : '') || 'Venue',
-        city: firstItem.item_category3 || '',
-        country: country
-      }
-    };
-    if (isUuid(firstItem.item_id)) event.event_id = firstItem.item_id;
+  /*
+   * STEP 2: Use the source sale_ref. A cached order ID alone is
+   * not evidence that the current purchase belongs to that booking.
+   */
+  var saleRef = first([
+    ecommerce.sale_ref,
+    purchaseEntry.sale_ref
+  ]);
+
+  var checkoutRecord = readCheckout(saleRef);
+  diagnostic(checkoutRecord ? 'SNAPSHOT_AVAILABLE' : 'SNAPSHOT_UNAVAILABLE');
+  var checkout = checkoutRecord ? checkoutRecord.data : {};
+  var storedOrderId = clean(checkout.hive_order_id);
+
+  // Never complete an unverified stored booking. Transaction identity is pending source validation.
+  var orderId = saleRef;
+
+  if (!orderId) {
+    diagnostic('SALE_REF_MISSING');
+
+    return;
   }
 
-  // Identify the purchaser: page field, dataLayer, or the email stored at checkout.
-  var email = val('input[type="email"]') || ec.email || load('hive_email');
-  if (!email) return; // collector requires email or phone to attribute the order
+  if (
+    saleRef &&
+    storedOrderId &&
+    saleRef !== storedOrderId
+  ) {
+    diagnostic('BOOKING_CONFLICT');
+  }
 
-  var payload = {
-    status: 'completed',
-    order_id: orderId,
-    event: event,
-    user: {
-      email: email,
-      first_name: load('hive_first') || undefined,
-      last_name: load('hive_last') || undefined
-    },
-    items: items.map(function (it, idx) {
-      return {
-        item_id: it.item_id || ('item_' + (idx + 1)),
-        tier_name: it.item_name || 'General Admission',
-        price: Number(it.price || 0),
-        quantity: Number(it.quantity || 1)
-      };
-    }),
-    value: Number(ec.value || 0)
-  };
+  /*
+   * Prevent repeated purchase submissions in the same tab.
+   */
+  var sentKey = 'hive_purchase_status_' + orderId;
 
   try {
-    fetch(ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      keepalive: true,
-      mode: 'cors'
-    }).then(function () {
-      // Clean up so the next checkout starts fresh.
-      try {
-        localStorage.removeItem('hive_order_id');
-        localStorage.removeItem('hive_event');
-        localStorage.removeItem('hive_email');
-        localStorage.removeItem('hive_first');
-        localStorage.removeItem('hive_last');
-      } catch (e) {}
-    }).catch(function () {});
+    var existingStatus = sessionStorage.getItem(sentKey);
+
+    if (
+      existingStatus === 'sending' ||
+      existingStatus === 'sent'
+    ) {
+      diagnostic('DUPLICATE_SKIPPED');
+      return;
+    }
+
+    sessionStorage.setItem(sentKey, 'sending');
   } catch (e) {}
+
+  /*
+   * STEP 3: Load the checkout event.
+   */
+  var sameBooking = !!saleRef && saleRef === storedOrderId;
+  var storedEvent = sameBooking ? parseJson(checkout.hive_event) : null;
+  var conflictingEvent = eventConflicts(storedEvent, firstItem);
+  if (conflictingEvent) {
+    diagnostic('EVENT_CONFLICT');
+    storedEvent = null;
+  }
+
+  var event = buildEvent(storedEvent, firstItem);
+
+  if (!validateEvent(event)) {
+    try {
+      sessionStorage.removeItem(sentKey);
+    } catch (e) {}
+
+    return;
+  }
+
+  /*
+   * STEP 4: Resolve the purchaser email.
+   */
+  var userData =
+    purchaseEntry.user_data ||
+    ecommerce.user_data ||
+    {};
+
+  var email = first([
+    ecommerce.email,
+    ecommerce.customer_email,
+    purchaseEntry.email,
+    purchaseEntry.customer_email,
+    userData.email,
+    userData.email_address,
+    typeof purchaseEntry.userEmail === 'string' ? purchaseEntry.userEmail : '',
+    typeof ecommerce.userEmail === 'string' ? ecommerce.userEmail : ''
+  ]);
+
+  var currentEmail = email;
+  var cachedEmail = clean(checkout.hive_email);
+  var conflictingCustomer = !!currentEmail && !!cachedEmail &&
+    currentEmail.toLowerCase() !== cachedEmail.toLowerCase();
+  if (conflictingCustomer) diagnostic('CUSTOMER_CONFLICT');
+  // Never inherit the previous customer's attributes or consent.
+  var useCheckout = sameBooking && !conflictingCustomer && !conflictingEvent;
+  function cached(key) { return useCheckout ? checkout[key] : ''; }
+  email = first([currentEmail, cached('hive_email'), inputValue('input[type="email"]')]);
+
+  if (conflictingCustomer && storedEvent) {
+    event = buildEvent(null, firstItem);
+    if (!validateEvent(event)) {
+      try { sessionStorage.removeItem(sentKey); } catch (e) {}
+      return;
+    }
+  }
+
+  if (!email) {
+    diagnostic('EMAIL_MISSING');
+
+    try {
+      sessionStorage.removeItem(sentKey);
+    } catch (e) {}
+
+    return;
+  }
+
+  /*
+   * STEP 5: Build completed ticket items.
+   */
+  var normalizedItems =
+    items.map(function (item, index) {
+      item = item || {};
+
+      return {
+        item_id: first([
+          item.ticket_id,
+          item.tier_id,
+          item.item_id,
+          item.sku,
+          'item_' + (index + 1)
+        ]),
+
+        tier_id:
+          first([
+            item.tier_id,
+            item.item_variant_id
+          ]) || undefined,
+
+        tier_name: first([
+          item.tier_name,
+          item.item_variant,
+          item.ticket_type,
+          item.item_name,
+          'General Admission'
+        ]),
+
+        price: numberOrZero(item.price),
+
+        quantity: positiveQuantity(
+          item.quantity === undefined || item.quantity === null || item.quantity === ''
+            ? item.qty
+            : item.quantity
+        ),
+
+        status: 'completed'
+      };
+    });
+
+  if (!normalizedItems.length) {
+    normalizedItems = [
+      {
+        item_id: 'item_1',
+        tier_name: 'General Admission',
+        price: numberOrZero(ecommerce.value),
+        quantity: 1,
+        status: 'completed'
+      }
+    ];
+  }
+
+  /*
+   * STEP 6: Build the completed-order payload.
+   */
+  var payload = {
+    status: 'completed',
+
+    order_id: orderId,
+
+    event: event,
+
+    user: {
+      email: email,
+
+      first_name:
+        first([
+          ecommerce.first_name,
+          ecommerce.customer_first_name,
+          purchaseEntry.first_name,
+          userData.first_name,
+          cached('hive_first')
+        ]) || undefined,
+
+      last_name:
+        first([
+          ecommerce.last_name,
+          ecommerce.customer_last_name,
+          purchaseEntry.last_name,
+          userData.last_name,
+          cached('hive_last')
+        ]) || undefined,
+
+      is_email_opt_in: cached('hive_opt_in') === 'true' &&
+        !!cachedEmail && email.toLowerCase() === cachedEmail.toLowerCase()
+          ? true : undefined
+    },
+
+    items: normalizedItems,
+
+    value: numberOrZero(ecommerce.value)
+  };
+
+  /*
+   * EDIT 1 (attach).
+   */
+  var currency = resolveCurrency([
+    ecommerce.currency,
+    ecommerce.currency_code,
+    purchaseEntry.currency,
+    purchaseEntry.currency_code,
+    firstItem.currency,
+    firstItem.currency_code,
+    cached('hive_currency')
+  ]);
+
+  if (currency) {
+    payload.currency = currency;
+  } else {
+    diagnostic('CURRENCY_MISSING');
+  }
+
+  var createdAt = clean(cached('hive_created_at'));
+
+  if (createdAt && !isNaN(Date.parse(createdAt))) {
+    payload.created_at = createdAt;
+  }
+
+  diagnostic('SUBMITTING', undefined, undefined, payload);
+
+  /*
+   * STEP 7: Send status completed.
+   */
+  fetch(ENDPOINT, {
+    method: 'POST',
+
+    headers: {
+      'Content-Type': 'application/json'
+    },
+
+    body: JSON.stringify(payload),
+
+    keepalive: true,
+    mode: 'cors'
+  })
+    .then(function (response) {
+      return response.text().then(function (text) {
+        var responseBody = text;
+
+        try {
+          responseBody = text ? JSON.parse(text) : null;
+        } catch (e) {}
+
+        if (!response.ok) {
+          var error =
+            new Error(
+              'Collector returned HTTP ' + response.status
+            );
+
+          error.requestId = responseRequestId(responseBody);
+          error.status = response.status;
+
+          throw error;
+        }
+
+        diagnostic('COLLECTOR_ACCEPTED', response.status, responseRequestId(responseBody));
+
+        try {
+          sessionStorage.setItem(sentKey, 'sent');
+        } catch (e) {}
+
+        /*
+         * Remove stored checkout data only after success.
+         */
+        cleanup(checkoutRecord, useCheckout);
+      });
+    })
+    .catch(function (error) {
+      diagnostic('COLLECTOR_FAILED', error.status, error.requestId);
+
+      try {
+        sessionStorage.removeItem(sentKey);
+      } catch (e) {}
+    });
 })();
 </script>

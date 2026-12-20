@@ -1,0 +1,923 @@
+<script>
+(function () {
+  'use strict';
+
+  // Local diagnostic codes only; never log raw metadata or response bodies.
+  function diagnostic(code, status, requestId) {
+    var record = { tag: 'event_page', code: code };
+    if (typeof status === 'number' && status % 1 === 0 && status >= 100 && status <= 599) record.http_status = status;
+    if (typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) record.request_id = requestId;
+    try { console.log('HIVE_BROWSER_DIAGNOSTIC ' + JSON.stringify(record)); } catch (e) {}
+  }
+
+  if (window.__hiveEventPageApiInstalled) {
+    return;
+  }
+
+  window.__hiveEventPageApiInstalled = true;
+
+  var ENDPOINT =
+    'https://hive-collector.onrender.com/collect/event';
+
+  var STORAGE_EVENT =
+    'hive_event';
+
+  var STORAGE_EVENT_URL =
+    'hive_event_url';
+
+  var STORAGE_META =
+    'hive_event_page_meta';
+
+  var STORAGE_SIGNATURE =
+    'hive_last_event_page_signature';
+
+
+  function clean(value) {
+    if (
+      value === null ||
+      value === undefined
+    ) {
+      return '';
+    }
+
+    var text =
+      String(value).trim();
+
+    if (
+      !text ||
+      text.toLowerCase() === 'undefined' ||
+      text.toLowerCase() === 'null'
+    ) {
+      return '';
+    }
+
+    return text;
+  }
+
+
+  function store(key, value) {
+    try {
+      localStorage.setItem(
+        key,
+        value
+      );
+    } catch (e) {}
+  }
+
+
+  function load(key) {
+    try {
+      return (
+        localStorage.getItem(key) ||
+        ''
+      );
+    } catch (e) {
+      return '';
+    }
+  }
+
+
+  function pad(value) {
+    var text =
+      String(value);
+
+    return text.length < 2
+      ? '0' + text
+      : text;
+  }
+
+
+  function isUuid(value) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      clean(value)
+    );
+  }
+
+
+  function normalizeUrl(value) {
+    var candidate =
+      clean(value);
+
+    if (!candidate) {
+      return '';
+    }
+
+    try {
+      var parsed =
+        new URL(
+          candidate,
+          window.location.origin
+        );
+
+      if (
+        parsed.protocol !== 'http:' &&
+        parsed.protocol !== 'https:'
+      ) {
+        return '';
+      }
+
+      if (!parsed.hostname || parsed.username || parsed.password) return '';
+      parsed.hash = '';
+
+      /*
+       * Never save GTM Preview parameters
+       * as part of the public event URL.
+       */
+      parsed.searchParams.delete(
+        'gtm_debug'
+      );
+
+      parsed.searchParams.delete(
+        'gtm_auth'
+      );
+
+      parsed.searchParams.delete(
+        'gtm_preview'
+      );
+
+      parsed.searchParams.delete(
+        'gtm_cookies_win'
+      );
+
+      return parsed.toString();
+
+    } catch (e) {
+      return '';
+    }
+  }
+
+
+  function getSlotId() {
+    try {
+      return clean(
+        new URL(
+          window.location.href
+        ).searchParams.get(
+          'slot_id'
+        )
+      );
+
+    } catch (e) {
+      return '';
+    }
+  }
+
+
+  function getVariantData(
+    slotId
+  ) {
+    var node =
+      document.querySelector(
+        '[data-react-class="listing/BookableVariantList"]'
+      );
+
+    var props = {};
+    var variant = {};
+    var analytics = {};
+
+    if (!node) {
+      return {
+        variant: variant,
+        analytics: analytics
+      };
+    }
+
+    try {
+      props =
+        JSON.parse(
+          node.getAttribute(
+            'data-react-props'
+          ) || '{}'
+        );
+
+    } catch (e) {
+      return {
+        variant: variant,
+        analytics: analytics
+      };
+    }
+
+    var variants = props && Array.isArray(props.variants) ? props.variants : [];
+    var matches = variants.filter(function (candidate) {
+      return candidate && typeof candidate === 'object' && slotId &&
+        clean(candidate.experienceSlotId) === slotId;
+    });
+    // A sole variant is not proof that it belongs to the requested slot.
+    if (matches.length !== 1) {
+      diagnostic(matches.length > 1 ? 'EVENT_SLOT_AMBIGUOUS' : 'EVENT_SLOT_UNMATCHED');
+      return { variant: {}, analytics: {} };
+    }
+    variant = matches[0];
+    analytics = variant.analyticsProps || {};
+
+    return {
+      variant: variant,
+      analytics: analytics
+    };
+  }
+
+
+  function getPageDetails() {
+    var node =
+      document.querySelector(
+        'h6.factual.product-details'
+      );
+
+    return node
+      ? clean(
+          node.textContent
+        ).replace(
+          /\s+/g,
+          ' '
+        )
+      : '';
+  }
+
+
+  function parseStartLocal(details) {
+  var text =
+    clean(details).replace(
+      /\s+/g,
+      ' '
+    );
+
+  var months = {
+    january: '01',
+    february: '02',
+    march: '03',
+    april: '04',
+    may: '05',
+    june: '06',
+    july: '07',
+    august: '08',
+    september: '09',
+    october: '10',
+    november: '11',
+    december: '12'
+  };
+
+  var match;
+  var day;
+  var monthName;
+  var year;
+  var hour;
+  var minute;
+  var ampm;
+
+  /*
+   * Format 1:
+   * August 15 2026 · 4:00PM
+   */
+  match = text.match(
+    /([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?[,]?\s+(\d{4})\s*[·\-]\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/i
+  );
+
+  if (match) {
+    monthName =
+      match[1].toLowerCase();
+
+    day =
+      match[2];
+
+    year =
+      match[3];
+
+    hour =
+      Number(match[4]);
+
+    minute =
+      match[5];
+
+    ampm =
+      clean(match[6])
+        .toUpperCase();
+  } else {
+
+    /*
+     * Format 2:
+     * 15 August 2026 · 16:00
+     */
+    match = text.match(
+      /(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)[,]?\s+(\d{4})\s*[·\-]\s*(\d{1,2}):(\d{2})\s*(AM|PM)?/i
+    );
+
+    if (!match) {
+      return '';
+    }
+
+    day =
+      match[1];
+
+    monthName =
+      match[2].toLowerCase();
+
+    year =
+      match[3];
+
+    hour =
+      Number(match[4]);
+
+    minute =
+      match[5];
+
+    ampm =
+      clean(match[6])
+        .toUpperCase();
+  }
+
+  var month =
+    months[monthName];
+
+  if (
+    !month ||
+    !isFinite(hour) ||
+    hour < 0 ||
+    hour > 23 ||
+    Number(minute) < 0 ||
+    Number(minute) > 59
+  ) {
+    return '';
+  }
+
+  var y = Number(year), mo = Number(month), d = Number(day);
+  var leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  var days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (y < 1 || d < 1 || d > days[mo - 1] || (ampm && (hour < 1 || hour > 12))) return '';
+
+  if (ampm === 'PM' && hour < 12) {
+    hour += 12;
+  }
+
+  if (ampm === 'AM' && hour === 12) {
+    hour = 0;
+  }
+
+  return (
+    year +
+    '-' +
+    month +
+    '-' +
+    pad(day) +
+    'T' +
+    pad(hour) +
+    ':' +
+    minute +
+    ':00'
+  );
+}
+
+
+  function firstBackgroundImageUrl(
+    backgroundImage
+  ) {
+    var match =
+      String(
+        backgroundImage || ''
+      ).match(
+        /url\((['"]?)(.*?)\1\)/i
+      );
+
+    return (
+      match &&
+      match[2]
+    )
+      ? match[2]
+      : '';
+  }
+
+
+  function getHeroImage() {
+    /*
+     * This is the source that successfully
+     * returned Banner1061.png on Joe's Live.
+     */
+    var node =
+      document.querySelector(
+        '.faux-image'
+      );
+
+    if (node) {
+      try {
+        var style =
+          window.getComputedStyle
+            ? window.getComputedStyle(
+                node
+              )
+            : null;
+
+        var background =
+          style
+            ? style.backgroundImage
+            : node.style
+                .backgroundImage;
+
+        var backgroundUrl =
+          normalizeUrl(
+            firstBackgroundImageUrl(
+              background
+            )
+          );
+
+        if (backgroundUrl) {
+          return backgroundUrl;
+        }
+
+      } catch (e) {}
+    }
+
+    /*
+     * Fallback for alternative Easol
+     * event-page layouts.
+     */
+    var images =
+      document.images || [];
+
+    var bestUrl = '';
+    var bestScore = -1;
+
+    var i;
+
+    for (
+      i = 0;
+      i < images.length;
+      i++
+    ) {
+      var image =
+        images[i];
+
+      var url =
+        normalizeUrl(
+          image.currentSrc ||
+          image.src ||
+          ''
+        );
+
+      if (!url) {
+        continue;
+      }
+
+      var metadata = [
+        image.alt || '',
+        image.id || '',
+        image.className || '',
+        url
+      ]
+        .join(' ')
+        .toLowerCase();
+
+      if (
+        /logo|favicon|sprite|avatar|payment|social|cookie|spinner|icon/.test(
+          metadata
+        )
+      ) {
+        continue;
+      }
+
+      var width =
+        Number(
+          image.naturalWidth ||
+          image.width ||
+          0
+        );
+
+      var height =
+        Number(
+          image.naturalHeight ||
+          image.height ||
+          0
+        );
+
+      if (
+        width &&
+        height &&
+        (
+          width < 300 ||
+          height < 300
+        )
+      ) {
+        continue;
+      }
+
+      var score = 0;
+
+      if (
+        /banner|hero|event|experience|product|cover/.test(
+          metadata
+        )
+      ) {
+        score += 1000;
+      }
+
+      if (
+        /static\.myeasol\.net|active_storage|representations|representation/.test(
+          metadata
+        )
+      ) {
+        score += 800;
+      }
+
+      if (
+        width &&
+        height
+      ) {
+        score +=
+          Math.min(
+            width * height,
+            1000000
+          ) / 1000;
+      }
+
+      if (
+        score >
+        bestScore
+      ) {
+        bestScore =
+          score;
+
+        bestUrl =
+          url;
+      }
+    }
+
+    return bestUrl;
+  }
+
+
+  function getFallbackName() {
+    var h1 =
+      document.querySelector(
+        'h1'
+      );
+
+    return h1
+      ? clean(
+          h1.textContent
+        )
+      : '';
+  }
+
+
+  function extract() {
+    var slotId =
+      getSlotId();
+
+    /*
+     * A specific slot is required.
+     * Generic product pages are not sent.
+     */
+    if (!slotId) {
+      return null;
+    }
+
+    var data =
+      getVariantData(
+        slotId
+      );
+
+    var variant =
+      data.variant || {};
+
+    var analytics =
+      data.analytics || {};
+
+    var details =
+      getPageDetails();
+
+    var startLocal =
+      parseStartLocal(
+        details
+      );
+
+    var eventId =
+      clean(
+        variant.id ||
+        analytics.id ||
+        ''
+      );
+
+    var productId =
+      clean(
+        analytics.productId ||
+        ''
+      );
+
+    var eventName =
+      clean(
+        analytics.name ||
+        getFallbackName()
+      );
+
+    var eventUrl =
+      normalizeUrl(
+        window.location.origin +
+        window.location.pathname +
+        '?slot_id=' +
+        encodeURIComponent(
+          slotId
+        )
+      );
+
+    var thumbnailUrl =
+      getHeroImage();
+
+    if (
+      !isUuid(eventId) ||
+      !eventName ||
+      !eventUrl ||
+      !startLocal
+    ) {
+      return null;
+    }
+
+    var event = {
+      event_id:
+        eventId,
+
+      name:
+        eventName,
+
+      event_url:
+        eventUrl,
+
+      start_at:
+        startLocal
+    };
+
+    if (thumbnailUrl) {
+      event.thumbnail_url =
+        thumbnailUrl;
+    }
+
+    return {
+      event:
+        event,
+
+      product_id:
+        productId,
+
+      slot_id:
+        slotId,
+
+      page_details:
+        details,
+
+      availability:
+        clean(
+          variant
+            .availabilityStatus ||
+          ''
+        )
+    };
+  }
+
+
+  function signatureFor(
+    meta
+  ) {
+    var event =
+      meta.event;
+
+    return [
+      event.event_id,
+      meta.slot_id,
+      event.name,
+      event.event_url,
+      event.start_at,
+      event.thumbnail_url || ''
+    ].join('|');
+  }
+
+
+  function saveMeta(
+    meta
+  ) {
+    /*
+     * Checkout may reuse the URL only after occurrence matching.
+     * Purchase uses its own booking-bound snapshot.
+     */
+    store(
+      STORAGE_EVENT,
+      JSON.stringify(
+        meta.event
+      )
+    );
+
+    store(
+      STORAGE_EVENT_URL,
+      meta.event.event_url
+    );
+
+    /*
+     * Keep Easol identifiers available
+     * for debugging/future use.
+     */
+    store(
+      STORAGE_META,
+      JSON.stringify(meta)
+    );
+  }
+
+
+  var sending = false;
+
+
+  function sendMeta(
+    meta
+  ) {
+    if (sending) {
+      return;
+    }
+
+    var signature =
+      signatureFor(meta);
+
+    var successfulSignature =
+      load(
+        STORAGE_SIGNATURE
+      );
+
+    /*
+     * Store metadata even if Hive has
+     * already received this event.
+     */
+    saveMeta(meta);
+
+    if (
+      signature ===
+      successfulSignature
+    ) {
+      diagnostic('DUPLICATE_SKIPPED');
+
+      return;
+    }
+
+    sending = true;
+
+    diagnostic('SUBMITTING');
+
+    fetch(
+      ENDPOINT,
+      {
+        method:
+          'POST',
+
+        headers: {
+          'Content-Type':
+            'application/json'
+        },
+
+        body:
+          JSON.stringify(
+            {
+              event:
+                meta.event
+            }
+          ),
+
+        keepalive:
+          true,
+
+        mode:
+          'cors'
+      }
+    )
+      .then(
+        function (
+          response
+        ) {
+          return response
+            .text()
+            .then(
+              function (
+                text
+              ) {
+                var responseBody =
+                  text;
+
+                try {
+                  responseBody =
+                    text
+                      ? JSON.parse(
+                          text
+                        )
+                      : null;
+
+                } catch (e) {}
+
+                if (
+                  !response.ok
+                ) {
+                  var error =
+                    new Error(
+                      'Collector returned HTTP ' +
+                      response.status
+                    );
+
+                  error.status =
+                    response.status;
+
+                  error.requestId = responseBody && typeof responseBody === 'object' ? responseBody.request_id : undefined;
+
+                  throw error;
+                }
+
+                store(
+                  STORAGE_SIGNATURE,
+                  signature
+                );
+
+                diagnostic('COLLECTOR_ACCEPTED', response.status,
+                  responseBody && typeof responseBody === 'object' ? responseBody.request_id : undefined);
+              }
+            );
+        }
+      )
+      .catch(
+        function (
+          error
+        ) {
+          diagnostic('COLLECTOR_FAILED', error && error.status, error && error.requestId);
+        }
+      )
+      .then(
+        function () {
+          sending = false;
+        }
+      );
+  }
+
+
+  /*
+   * Easol/React content may not be ready
+   * immediately at DOM Ready.
+   *
+   * Give the page a few seconds to expose
+   * the variant and hero image.
+   */
+  var attempts = 0;
+
+  var MAX_ATTEMPTS =
+    6;
+
+  var RETRY_DELAYS = [
+    0,
+    400,
+    900,
+    1600,
+    2800,
+    4500
+  ];
+
+
+  function attempt() {
+    attempts += 1;
+
+    var meta =
+      extract();
+
+    /*
+     * Prefer waiting for the real hero
+     * image before creating the Hive event.
+     */
+    if (
+      meta &&
+      meta.event
+        .thumbnail_url
+    ) {
+      sendMeta(meta);
+      return;
+    }
+
+    if (
+      attempts >=
+      MAX_ATTEMPTS
+    ) {
+      /*
+       * Event creation is more important
+       * than the image. Send the event even
+       * if a different Easol layout did not
+       * expose artwork.
+       */
+      if (meta) {
+        sendMeta(meta);
+
+      } else {
+        diagnostic('EVENT_METADATA_UNAVAILABLE');
+      }
+
+      return;
+    }
+
+    setTimeout(
+      attempt,
+      RETRY_DELAYS[
+        attempts
+      ] || 1000
+    );
+  }
+
+
+  attempt();
+
+})();
+</script>

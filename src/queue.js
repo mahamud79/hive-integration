@@ -99,6 +99,21 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
     if (!out || out.error || !Object.hasOwn(out, 'result')) throw new Error('Queue cache request failed');
     return out.result;
   }
+  // Correlate collector request_id -> generated queue job_id -> worker outcome.
+  // Only fixed codes, generated UUIDs and bounded numeric metadata are logged.
+  // Observability must not change queue transitions if the logger fails.
+  function queueDiagnostic(job, code, phase, status, delay) {
+    try {
+      const entry = { code };
+      if (typeof job?.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(job.id)) entry.job_id = job.id;
+      if (job?.kind === 'event' || job?.kind === 'order') entry.kind = job.kind;
+      if (Number.isSafeInteger(job?.attempts) && job.attempts >= 0) entry.attempts = job.attempts;
+      if (phase === 'event' || phase === 'order') entry.phase = phase;
+      if (Number.isInteger(status) && status >= 100 && status <= 599) entry.http_status = status;
+      if (Number.isSafeInteger(delay) && delay >= 0) entry.delay_ms = delay;
+      logger.log('QUEUE_DIAGNOSTIC ' + JSON.stringify(entry));
+    } catch { /* Diagnostics are best-effort. */ }
+  }
   const cacheKey = eventId => 'hive_event_sent:' + eventId;
   async function enqueue(kind, data) {
     const timestamp = now();
@@ -106,6 +121,7 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
     if (!validJob(job)) throw new TypeError('Invalid queue job');
     await store.enqueue(job, timestamp);
     logger.log('QUEUED ' + kind);
+    queueDiagnostic(job, 'ENQUEUED');
     return job.id;
   }
   async function queueDepth() {
@@ -123,6 +139,7 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
       logger.warn(moved ? 'QUEUE MALFORMED member quarantined' : 'QUEUE MALFORMED claim no longer owned');
       return;
     }
+    queueDiagnostic(job, 'CLAIMED');
     let lost = false, stopped = false, renewal = null;
     // Coalesce heartbeat and explicit ownership checks; stale owners cannot
     // renew or finalize. If Redis is unavailable, fail closed for this claim.
@@ -146,7 +163,12 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
     }
     async function hiveCall(fn, phase, data) {
       await ensureLease();
-      try { await fn([data]); } catch (err) { throw new HiveFailure(err, phase); }
+      try { await fn([data]); } catch (err) {
+        queueDiagnostic(job, 'HIVE_CALL_FAILED', phase, err?.status);
+        throw new HiveFailure(err, phase);
+      }
+      // A resolved upstream call does not prove final Hive ingestion.
+      queueDiagnostic(job, 'HIVE_CALL_RESOLVED', phase);
       await ensureLease();
     }
     async function sendEvent(event, forced = false) {
@@ -164,6 +186,8 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
           (hasImage && previous !== marker)) {
         await hiveCall(pushEvents, 'event', event);
         await cache(['SET', key, marker, 'EX', String(eventTtl)]);
+      } else {
+        queueDiagnostic(job, 'EVENT_CACHE_SKIPPED', 'event');
       }
     }
     try {
@@ -197,11 +221,13 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
         // If the transition fails, the original receipt remains recoverable.
         const moved = await store.retry(claim, job, DEPENDENCY_WAIT_MS);
         logger.log(moved ? 'QUEUE event repair accepted; order deferred' : 'QUEUE DEFER claim no longer owned');
+        queueDiagnostic(job, moved ? 'DEPENDENCY_DEFERRED' : 'DEFER_NOT_OWNED', 'order', undefined, DEPENDENCY_WAIT_MS);
         return;
       }
       if (!failure) {
         const acked = await store.ack(claim);
         logger.log(acked ? 'DELIVERED ' + job.kind : 'QUEUE ACK claim no longer owned');
+        queueDiagnostic(job, acked ? 'ACKNOWLEDGED' : 'ACK_NOT_OWNED');
         return;
       }
       const err = failure.cause;
@@ -225,16 +251,19 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
       if (permanent || attempts >= maxAttempts) {
         const moved = await store.deadLetter(claim, updated);
         logger.warn(moved ? 'DEAD LETTER ' + job.kind + ' attempt ' + attempts : 'QUEUE DEAD claim no longer owned');
+        queueDiagnostic(updated, moved ? 'DEAD_LETTERED' : 'DEAD_NOT_OWNED', failure.phase, status);
       } else {
         const delay = missing ? DEPENDENCY_WAIT_MS + Math.max(0, Math.min(499, Math.floor(random() * 500))) :
           retryDelay(err, attempts, now(), random);
         const moved = await store.retry(claim, updated, delay);
         logger.warn(moved ? 'REQUEUED ' + job.kind + ' attempt ' + attempts + ' delay ' + delay : 'QUEUE RETRY claim no longer owned');
+        queueDiagnostic(updated, moved ? 'REQUEUED' : 'RETRY_NOT_OWNED', failure.phase, status, delay);
       }
     } catch (err) {
       // Never delete or transition a claim after an ambiguous storage failure.
       // The expired receipt will be recovered by a subsequent worker tick.
       logger.warn(err instanceof LeaseLost ? 'QUEUE lease lost; recovery pending' : 'QUEUE processing interrupted; recovery pending');
+      queueDiagnostic(job, err instanceof LeaseLost ? 'LEASE_LOST' : 'RECOVERY_PENDING');
     } finally { await stopHeartbeat(); }
   }
   let running = false;

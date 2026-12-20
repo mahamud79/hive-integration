@@ -1,146 +1,1576 @@
+<!--
+  GTM Custom HTML tag: Hive - Checkout Started (API)
+  Trigger: Custom Event = begin_checkout
+
+  Revision notes:
+  1. Adds payload.currency (dataLayer -> <meta name="currency"> fallback).
+  2. Referrer fallback validated against isAcceptableReferrerEvent() so
+     listing/search pages can no longer become the event URL.
+  3. Storefront region fields (item.city / item.country) are no longer
+     mapped into event.venue; "EU"/"Europe" values are discarded.
+  4. Start-time parser accepts hyphens/en-dashes, lowercase am/pm and
+     "Start times:" (fixes CA "Starts - 7:00 pm" and Kilkenny).
+  5. isUsableEventUrl accepts the bare show slugs used on www/eu
+     (e.g. /newquay), so a correct item_url is no longer discarded.
+  6. Stored event URL is keyed to the event_id.
+  7. Missing-email abort logs instead of returning silently.
+  8. NEW: thumbnail_url. The checkout page carries no show artwork, and
+     the Event Page tag never runs on bare-slug show pages, so events
+     reached Hive with no image. The show page IS same-origin with the
+     checkout page, so we fetch it in the customer's browser (which
+     already holds the Cloudflare clearance cookie - a server-side fetch
+     from Render gets challenged) and read its og:image. Result cached
+     in localStorage per event_id. Hard 2.5s timeout: a slow or blocked
+     fetch must never delay or block the order.
+-->
 <script>
-(function() {
-  // 1. PATH CHECK: Only run on checkout pages
-  try {
-    var path = (window.location && window.location.pathname) ? window.location.pathname.toLowerCase() : '';
-    if (path.indexOf('/checkout') === -1 && path.indexOf('/cart/checkout') === -1) return;
-  } catch (e) {
+(function () {
+  'use strict';
+
+  // Local console diagnostics only. No telemetry or raw customer data.
+  function diagnostic(code, status, requestId, summary) {
+    var record = { tag: 'checkout', code: code };
+    if (typeof status === 'number' && status % 1 === 0 && status >= 100 && status <= 599) record.http_status = status;
+    if (typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) record.request_id = requestId;
+    if (summary) {
+      record.order_id_present = !!summary.order_id;
+      record.email_present = !!(summary.user && summary.user.email);
+      record.event_id_present = !!(summary.event && summary.event.event_id);
+      record.thumbnail_present = !!(summary.event && summary.event.thumbnail_url);
+      record.item_lines = Array.isArray(summary.items) ? summary.items.length : 0;
+    }
+    try { console.log('HIVE_BROWSER_DIAGNOSTIC ' + JSON.stringify(record)); } catch (e) {}
+  }
+
+  function responseRequestId(body) {
+    return body && typeof body === 'object' ? body.request_id : undefined;
+  }
+
+
+  if (window.__hiveCheckoutStartedApiInstalled) {
     return;
   }
 
-  var COLLECTOR_URL = 'https://hive-collector.onrender.com';
-  var ENDPOINT = COLLECTOR_URL + '/collect/order';
+  window.__hiveCheckoutStartedApiInstalled = true;
 
-  // 2. DOM HELPERS
-  function val(sel) { var el = document.querySelector(sel); return el ? (el.value || '').trim() : ''; }
-  function getEmail() { return val('input[type="email"]'); }
-  function getFirst() { return val('input[name*="first"]') || val('input[placeholder*="First"]'); }
-  function getLast()  { return val('input[name*="last"]')  || val('input[placeholder*="Last"]'); }
-  function getOptIn() {
-    var cb = document.querySelector('input[type="checkbox"][name="consent_to_marketing_emails"]');
-    return cb ? !!cb.checked : false;
-  }
+  var ENDPOINT =
+    'https://hive-collector.onrender.com/collect/order';
 
-  function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
-  function load(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+  var THUMBNAIL_TIMEOUT_MS = 2500;
 
-  function orderId() {
-    var id = load('hive_order_id');
-    if (!id) {
-      id = 'order_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-      store('hive_order_id', id);
+  function clean(value) {
+    if (value === null || value === undefined) {
+      return '';
     }
-    return id;
-  }
 
-  function checkoutEcom() {
-    var dl = window.dataLayer || [];
-    for (var i = dl.length - 1; i >= 0; i--) {
-      if (dl[i] && dl[i].event === 'begin_checkout' && dl[i].ecommerce) return dl[i].ecommerce;
+    var text = String(value).trim();
+
+    if (
+      !text ||
+      text.toLowerCase() === 'undefined' ||
+      text.toLowerCase() === 'null'
+    ) {
+      return '';
     }
-    return null;
+
+    return text;
   }
 
-  function isUuid(v) {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v || '');
-  }
+  function first(values) {
+    for (var i = 0; i < values.length; i++) {
+      var value = clean(values[i]);
 
-  function buildEvent(item) {
-    var date = item.item_date || '';
-    var country = item.item_brand ? String(item.item_brand).replace('Bingo Loco ', '').trim() : '';
-    var ev = {
-      name: item.item_name || document.title,
-      start_at: date ? date + 'T18:00:00Z' : new Date().toISOString(),
-      end_at: date ? date + 'T23:00:00Z' : undefined,
-      url: document.referrer || location.href,
-      venue: {
-        name: (item.item_name ? String(item.item_name).split(' - ')[0] : '') || item.item_name || 'Venue',
-        city: item.item_category3 || '',
-        country: country
+      if (value) {
+        return value;
       }
-    };
-    if (isUuid(item.item_id)) ev.event_id = item.item_id;
-    return ev;
+    }
+
+    return '';
   }
 
-  // 3. PAYLOAD GENERATION (with stricter email validation)
-  function buildPayload() {
-    var email = getEmail();
-    // stricter email validation to avoid partial / malformed addresses
-    var emailIsValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email || '');
-    if (!emailIsValid) return null;
-
-    var ec = checkoutEcom();
-    var item = (ec && ec.items && ec.items[0]) ? ec.items[0] : {};
-    var event = buildEvent(item);
-
-    store('hive_event', JSON.stringify(event));
-    store('hive_email', email);
-    store('hive_first', getFirst());
-    store('hive_last', getLast());
-
-    return {
-      status: 'started',
-      order_id: orderId(),
-      event: event,
-      user: {
-        email: email,
-        first_name: getFirst(),
-        last_name: getLast(),
-        is_email_opt_in: getOptIn()
-      },
-      items: [{
-        item_id: item.item_id || 'item_1',
-        tier_name: item.item_name || 'General Admission',
-        price: Number(item.price || (ec && ec.value) || 0),
-        quantity: Number(item.quantity || 1)
-      }],
-      value: Number((ec && ec.value) || item.price || 0)
-    };
-  }
-
-  // 4. SEND LOGIC
-  var lastSig = '';
-  function send() {
-    var payload = buildPayload();
-    if (!payload) return;
-    var u = payload.user;
-    var sig = u.email + '|' + u.first_name + '|' + u.last_name + '|' + u.is_email_opt_in;
-    if (sig === lastSig) return;
-    lastSig = sig;
+  function store(key, value) {
     try {
-      fetch(ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        keepalive: true,
-        mode: 'cors'
-      }).catch(function () {});
+      localStorage.setItem(key, value);
     } catch (e) {}
   }
 
-  // 5. EVENT LISTENERS (longer debounce to wait for autofill/typing)
+  function load(key) {
+    try {
+      return localStorage.getItem(key) || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  // Per-booking snapshot, scoped to this tab and origin. Never trust legacy
+  // shared checkout keys as proof of a purchase's customer or event.
+  var CHECKOUT_TTL_MS = 6 * 60 * 60 * 1000;
+
+  function checkoutKey(orderId) {
+    return 'hive_checkout_v2:' + encodeURIComponent(orderId);
+  }
+
+  function sessionGet(key) {
+    try { return sessionStorage.getItem(key) || ''; }
+    catch (e) { return ''; }
+  }
+
+  function readCheckout(orderId) {
+    if (!orderId) return null;
+    var key = checkoutKey(orderId);
+    var raw = sessionGet(key);
+    try {
+      var data = JSON.parse(raw);
+      var age = Date.now() - data.saved_at;
+      if (data.version !== 2 || data.hive_order_id !== orderId ||
+          typeof data.saved_at !== 'number' || !isFinite(age) ||
+          age < 0 || age > CHECKOUT_TTL_MS) {
+        try { sessionStorage.removeItem(key); } catch (e) {}
+        return null;
+      }
+      return { key: key, raw: raw, data: data };
+    } catch (e) { return null; }
+  }
+
+  function sessionPut(key, value) {
+    try { sessionStorage.setItem(key, value); } catch (e) {}
+  }
+
+  function saveCheckout(payload) {
+    var user = payload.user;
+    sessionPut(checkoutKey(payload.order_id), JSON.stringify({
+      version: 2,
+      saved_at: Date.now(),
+      hive_order_id: payload.order_id,
+      hive_event: JSON.stringify(payload.event),
+      hive_email: user.email,
+      hive_first: user.first_name || '',
+      hive_last: user.last_name || '',
+      hive_opt_in: user.is_email_opt_in === true ? 'true' : '',
+      hive_created_at: payload.created_at,
+      hive_currency: payload.currency || ''
+    }));
+  }
+
+  function field(selector) {
+    try {
+      var element = document.querySelector(selector);
+
+      return element ? clean(element.value) : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function isEmail(value) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean(value));
+  }
+
+  function isUuid(value) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      clean(value)
+    );
+  }
+
+  function isHttpUrl(value) {
+    try {
+      var parsed = new URL(value);
+
+      return (
+        parsed.protocol === 'http:' ||
+        parsed.protocol === 'https:'
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Artwork is optional. Validate URL syntax, not remote availability.
+  function validThumbnail(value) {
+    if (typeof value !== 'string') return '';
+    var text = value.trim();
+    if (!/^https?:\/\//i.test(text)) return '';
+    try {
+      var parsed = new URL(text);
+      if (!parsed.hostname || parsed.username || parsed.password) return '';
+      return isHttpUrl(text) ? text : '';
+    } catch (e) { return ''; }
+  }
+
+  // Validate source wall-clock components without using the browser's timezone.
+  function isCalendarDate(value) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!m) return false;
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    var leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    var days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return y >= 1 && mo >= 1 && mo <= 12 && d >= 1 && d <= days[mo - 1];
+  }
+
+  function isIsoDateTime(value) {
+    var text = clean(value);
+    var m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
+    if (!m || !isCalendarDate(m[1]) || Number(m[2]) > 23 ||
+        Number(m[3]) > 59 || Number(m[4] || 0) > 59) return false;
+    if (m[6] && m[6] !== 'Z') {
+      var offset = m[6].replace(':', '');
+      if (Number(offset.slice(1, 3)) > 23 || Number(offset.slice(3)) > 59) return false;
+    }
+    return true;
+  }
+
+  function numberOrZero(value) {
+    var number = Number(value);
+
+    return isFinite(number) ? number : 0;
+  }
+
+  function positiveQuantity(value) {
+    var number = Number(value);
+
+    return (isFinite(number) && number > 0) ? number : 1;
+  }
+
+  function getPrice(item) {
+    var direct = first([
+      item.price,
+      item.unit_price
+    ]);
+
+    if (direct) {
+      return numberOrZero(direct);
+    }
+
+    var cents = Number(item.price_in_cents);
+
+    return isFinite(cents) ? cents / 100 : 0;
+  }
+
+  /*
+   * EDIT 1
+   *
+   * Resolve the ISO-4217 currency the customer is actually
+   * paying in. The storefront is geo-priced per visitor, so the
+   * same show can legitimately be CAD, GBP, EUR or USD.
+   */
+  function resolveCurrency(sources) {
+    var metaValue = '';
+
+    try {
+      var meta =
+        document.querySelector('meta[name="currency"]');
+
+      metaValue = meta ? meta.content : '';
+    } catch (e) {}
+
+    var candidate =
+      first(sources.concat([metaValue]));
+
+    return /^[A-Za-z]{3}$/.test(candidate)
+      ? candidate.toUpperCase()
+      : '';
+  }
+
+  function findCheckoutEntry() {
+    var dataLayer = window.dataLayer || [];
+
+    for (var i = dataLayer.length - 1; i >= 0; i--) {
+      var entry = dataLayer[i];
+
+      if (
+        entry &&
+        entry.ecommerce &&
+        (
+          entry.event === 'begin_checkout' ||
+          entry.event === 'checkout' ||
+          entry.event === 'checkout_progress'
+        )
+      ) {
+        return entry;
+      }
+    }
+
+    return null;
+  }
+
+  function checkoutItems(ecommerce) {
+    if (ecommerce.items && ecommerce.items.length) {
+      return ecommerce.items;
+    }
+
+    if (ecommerce.products && ecommerce.products.length) {
+      return ecommerce.products;
+    }
+
+    return [];
+  }
+
+  function resolveEventId(item) {
+    var candidates = [
+      item.ticketed_event_id,
+      item.event_id,
+      item.external_id,
+      item.item_id
+    ];
+
+    for (var i = 0; i < candidates.length; i++) {
+      var candidate = clean(candidates[i]);
+
+      if (isUuid(candidate)) {
+        return candidate;
+      }
+    }
+
+    return '';
+  }
+
+  // Same source-only start-time resolver in checkout and purchase tags.
+  // Preserve explicit offsets and local wall time; do not assume UTC or
+  // convert using the visitor's timezone. Venue timezone semantics need QA.
+  function extractStartTimeFromName(name) {
+    var pattern = /\bstarts?(?:\s+times?)?\s*[-–—:]*\s*(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*([ap])\.?\s*m\.?/ig;
+    var text = clean(name), match, found = '';
+    while ((match = pattern.exec(text))) {
+      var hour = Number(match[1]), minute = Number(match[2] || 0);
+      if (hour < 1 || hour > 12 || minute > 59) return '';
+      hour = hour % 12 + (match[3].toLowerCase() === 'p' ? 12 : 0);
+      var value = ('0' + hour).slice(-2) + ':' + ('0' + minute).slice(-2) + ':00';
+      if (found && found !== value) return '';
+      found = value;
+    }
+    return found;
+  }
+
+  function resolveStartAt(item) {
+    item = item || {};
+    var completeCandidates = [item.start_at, item.event_start_at,
+      item.item_start_at, item.item_datetime, item.event_datetime,
+      item.datetime, item.item_date, item.event_date, item.date];
+    for (var i = 0; i < completeCandidates.length; i++) {
+      var complete = clean(completeCandidates[i]);
+      if (isIsoDateTime(complete)) return complete;
+    }
+    var date = first([item.item_date, item.event_date, item.date]);
+    if (!isCalendarDate(date)) return '';
+    var time = first([item.item_time, item.event_time, item.start_time, item.time]);
+    if (time) {
+      var m = /^(\d{2}:\d{2})(?::(\d{2})(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(time);
+      if (!m) return '';
+      var combined = date + 'T' + m[1] + ':' + (m[2] || '00') + (m[3] || '') + (m[4] || '');
+      return isIsoDateTime(combined) ? combined : '';
+    }
+    var labelTime = extractStartTimeFromName(first([item.item_name, item.event_name, item.name]));
+    var result = labelTime ? date + 'T' + labelTime : '';
+    return isIsoDateTime(result) ? result : '';
+  }
+
+  function normalizeUrl(value) {
+    var candidate = clean(value);
+
+    if (!candidate) {
+      return '';
+    }
+
+    try {
+      var parsed =
+        new URL(candidate, window.location.origin);
+
+      if (
+        parsed.protocol !== 'http:' &&
+        parsed.protocol !== 'https:'
+      ) {
+        return '';
+      }
+
+      parsed.hash = '';
+
+      return parsed.href;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function isBingoLocoHost(hostname) {
+    var host = clean(hostname).toLowerCase();
+
+    return (
+      host === 'bingoloco.com' ||
+      host.slice(-14) === '.bingoloco.com'
+    );
+  }
+
+  /*
+   * Known non-event top-level pages. Extend this list if more
+   * marketing slugs turn up in the logs.
+   */
+  var NON_EVENT_SLUGS =
+    /^\/(all-events|events|experiences|shows|locations|search|blog|faq|contact|about|terms|privacy|gift-cards|groups|press|checkout|cart)$/;
+
+  /*
+   * EDIT 2 + EDIT 5
+   *
+   * A URL is usable as the event URL only if it points at a
+   * single show. Rejects listing, faceted search, cart,
+   * checkout and static marketing pages.
+   */
+  function isUsableEventUrl(value) {
+    var normalized = normalizeUrl(value);
+
+    if (!normalized) {
+      return false;
+    }
+
+    try {
+      var parsed = new URL(normalized);
+
+      if (!isBingoLocoHost(parsed.hostname)) {
+        return false;
+      }
+
+      var path =
+        parsed.pathname.toLowerCase().replace(/\/+$/, '');
+
+      var query = parsed.search.toLowerCase();
+
+      if (
+        query.indexOf('search[') !== -1 ||
+        query.indexOf('search%5b') !== -1
+      ) {
+        return false;
+      }
+
+      if (
+        path === '' ||
+        path.indexOf('/checkout') !== -1 ||
+        path.indexOf('/cart') === 0 ||
+        NON_EVENT_SLUGS.test(path)
+      ) {
+        return false;
+      }
+
+      if (/^\/experiences\/[0-9a-f-]{30,}$/i.test(path)) {
+        return false;
+      }
+
+      /*
+       * US/CA booking pages.
+       */
+      if (/^\/shop\/[^/]+/i.test(path)) {
+        return true;
+      }
+
+      if (
+        /^\/experiences\/[^/]+/i.test(path) ||
+        /^\/events?\/[^/]+/i.test(path)
+      ) {
+        return true;
+      }
+
+      /*
+       * www/eu/ca show pages, e.g. /montreal, /newquay.
+       */
+      if (/^\/[a-z0-9][a-z0-9-]{2,}$/.test(path)) {
+        return true;
+      }
+
+      if (
+        parsed.searchParams &&
+        parsed.searchParams.get('slot_id')
+      ) {
+        return true;
+      }
+
+      return false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isAcceptableReferrerEvent(url) {
+    return isUsableEventUrl(url);
+  }
+
+  /*
+   * EDIT 6
+   *
+   * Only reuse a stored event URL when it belongs to the event
+   * actually being purchased.
+   */
+  function storedEventUrl(eventId, item, startAt) {
+    var id = clean(eventId);
+
+    if (!id) {
+      return '';
+    }
+
+    try {
+      var stored = JSON.parse(load('hive_event'));
+
+      // A product can have multiple occurrences; ID alone is not sufficient.
+      if (stored && clean(stored.event_id) === id &&
+          startAt && clean(stored.start_at) === startAt) {
+        var url = clean(stored.event_url || stored.url);
+        var slot = clean(item.slot_id);
+        if (slot && new URL(url).searchParams.get('slot_id') !== slot) return '';
+        return url;
+      }
+    } catch (e) {}
+
+    return '';
+  }
+
+  function resolveEventUrl(item, eventId) {
+    var candidates = [
+      item.item_url,
+      item.event_url,
+      item.url,
+      item.item_link,
+      item.event_link,
+      storedEventUrl(eventId, item, resolveStartAt(item))
+    ];
+
+    for (var i = 0; i < candidates.length; i++) {
+      if (isUsableEventUrl(candidates[i])) {
+        return normalizeUrl(candidates[i]);
+      }
+    }
+
+    var referrer = clean(document.referrer);
+
+    if (
+      referrer &&
+      isHttpUrl(referrer) &&
+      isAcceptableReferrerEvent(referrer)
+    ) {
+      return normalizeUrl(referrer);
+    }
+
+    return '';
+  }
+
+  /* ------------------------------------------------------- *
+   * EDIT 8 - og:image fetch
+   * ------------------------------------------------------- */
+
+  var thumbnailCache = {};
+  var thumbnailAttempted = {};
+
+  function thumbnailStorageKey(eventId) {
+    return 'hive_thumb_' + eventId;
+  }
+
+  function isSameOrigin(url) {
+    try {
+      return (
+        new URL(url).origin === window.location.origin
+      );
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function extractOgImage(html) {
+    var text = String(html || '');
+
+    var tags =
+      text.match(/<meta[^>]+>/gi) || [];
+
+    for (var i = 0; i < tags.length; i++) {
+      var tag = tags[i];
+
+      if (
+        !/(?:property|name)\s*=\s*["']og:image["']/i.test(tag)
+      ) {
+        continue;
+      }
+
+      var content =
+        tag.match(/content\s*=\s*["']([^"']+)["']/i);
+
+      if (content && content[1]) {
+        return normalizeUrl(
+          content[1].replace(/&amp;/g, '&')
+        );
+      }
+    }
+
+    for (var j = 0; j < tags.length; j++) {
+      var altTag = tags[j];
+
+      if (
+        !/(?:property|name)\s*=\s*["']twitter:image["']/i.test(
+          altTag
+        )
+      ) {
+        continue;
+      }
+
+      var altContent =
+        altTag.match(/content\s*=\s*["']([^"']+)["']/i);
+
+      if (altContent && altContent[1]) {
+        return normalizeUrl(
+          altContent[1].replace(/&amp;/g, '&')
+        );
+      }
+    }
+
+    return '';
+  }
+
+  /*
+   * Easol serves og:image as an ActiveStorage redirect. Hive's
+   * email renderer fetches from a datacentre IP and may be
+   * challenged on that hop, so resolve the redirect here and
+   * send the final asset URL instead.
+   */
+  function resolveRedirectedImage(url, done) {
+    if (url.indexOf('/rails/active_storage/') === -1) {
+      done(url);
+
+      return;
+    }
+
+    var finished = false;
+
+    var timer = setTimeout(function () {
+      if (!finished) {
+        finished = true;
+
+        done(url);
+      }
+    }, THUMBNAIL_TIMEOUT_MS);
+
+    try {
+      fetch(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        redirect: 'follow'
+      })
+        .then(function (response) {
+          var finalUrl =
+            normalizeUrl(response.url || '');
+
+          if (!finished) {
+            finished = true;
+
+            clearTimeout(timer);
+
+            done(
+              response.ok && finalUrl ? finalUrl : url
+            );
+          }
+        })
+        .catch(function () {
+          if (!finished) {
+            finished = true;
+
+            clearTimeout(timer);
+
+            done(url);
+          }
+        });
+    } catch (e) {
+      if (!finished) {
+        finished = true;
+
+        clearTimeout(timer);
+
+        done(url);
+      }
+    }
+  }
+
+  function ensureThumbnail(eventId, eventUrl, done) {
+    var id = clean(eventId);
+
+    if (!id || !eventUrl) {
+      done();
+
+      return;
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(thumbnailCache, id)
+    ) {
+      done();
+
+      return;
+    }
+
+    var stored = clean(load(thumbnailStorageKey(id)));
+    var validStored = validThumbnail(stored);
+    if (stored && !validStored) diagnostic('THUMBNAIL_INVALID_OMITTED');
+
+    if (validStored) {
+      thumbnailCache[id] = validStored;
+
+      done();
+
+      return;
+    }
+
+    if (thumbnailAttempted[id]) {
+      done();
+
+      return;
+    }
+
+    if (!isSameOrigin(eventUrl)) {
+      diagnostic('IMAGE_CROSS_ORIGIN');
+
+      thumbnailCache[id] = '';
+
+      done();
+
+      return;
+    }
+
+    thumbnailAttempted[id] = true;
+
+    var finished = false;
+
+    function finish() {
+      if (!finished) {
+        finished = true;
+
+        done();
+      }
+    }
+
+    var timer = setTimeout(finish, THUMBNAIL_TIMEOUT_MS);
+
+    try {
+      fetch(eventUrl, {
+        method: 'GET',
+        credentials: 'same-origin'
+      })
+        .then(function (response) {
+          if (!response.ok) {
+            throw new Error(
+              'HTTP ' + response.status
+            );
+          }
+
+          return response.text();
+        })
+        .then(function (html) {
+          var image = extractOgImage(html);
+
+          if (!image) {
+            thumbnailCache[id] = '';
+
+            clearTimeout(timer);
+
+            finish();
+
+            return;
+          }
+
+          resolveRedirectedImage(image, function (finalUrl) {
+            var validFinal = validThumbnail(finalUrl);
+            thumbnailCache[id] = validFinal;
+            if (validFinal) store(thumbnailStorageKey(id), validFinal);
+            else if (finalUrl) diagnostic('THUMBNAIL_INVALID_OMITTED');
+
+            clearTimeout(timer);
+
+            finish();
+          });
+        })
+        .catch(function (error) {
+          diagnostic('IMAGE_LOOKUP_FAILED');
+
+          thumbnailCache[id] = '';
+
+          clearTimeout(timer);
+
+          finish();
+        });
+    } catch (e) {
+      clearTimeout(timer);
+
+      finish();
+    }
+  }
+
+  /* ------------------------------------------------------- */
+
+  function imageCandidateScore(url, width, height, metadata) {
+    var lowerUrl = String(url || '').toLowerCase();
+    var lowerMetadata = String(metadata || '').toLowerCase();
+    var combined = lowerUrl + ' ' + lowerMetadata;
+
+    if (
+      !isHttpUrl(url) ||
+      /logo|favicon|sprite|avatar|payment|trust|social|cookie|spinner|placeholder|blank|transparent|flag|icon/i.test(
+        combined
+      )
+    ) {
+      return -1;
+    }
+
+    var w = Number(width || 0);
+    var h = Number(height || 0);
+
+    if (w > 0 && h > 0 && (w < 240 || h < 240)) {
+      return -1;
+    }
+
+    var score = 0;
+
+    if (w > 0 && h > 0) {
+      score += Math.min(w * h, 1000000) / 1000;
+
+      var ratio = w > h ? w / h : h / w;
+
+      if (ratio <= 1.35) {
+        score += 500;
+      }
+
+      if (w >= 500 && h >= 500) {
+        score += 400;
+      }
+    }
+
+    if (
+      /hero|banner|event|experience|product|cover|featured|card/i.test(
+        combined
+      )
+    ) {
+      score += 800;
+    }
+
+    if (/static\.myeasol\.net|cloudflarestorage\.com/i.test(lowerUrl)) {
+      score += 700;
+    }
+
+    if (
+      /active_storage|representations|representation/i.test(
+        lowerUrl
+      )
+    ) {
+      score += 600;
+    }
+
+    if (/\.(png|jpe?g|webp)(\?|$)/i.test(lowerUrl)) {
+      score += 250;
+    }
+
+    return score;
+  }
+
+  function addImageCandidate(list, url, width, height, metadata) {
+    var normalized = normalizeUrl(url);
+
+    if (!isHttpUrl(normalized)) {
+      return;
+    }
+
+    var score =
+      imageCandidateScore(normalized, width, height, metadata);
+
+    if (score < 0) {
+      return;
+    }
+
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].url === normalized) {
+        if (score > list[i].score) {
+          list[i].score = score;
+        }
+
+        return;
+      }
+    }
+
+    list.push({
+      url: normalized,
+      score: score
+    });
+  }
+
+  function firstBackgroundImageUrl(backgroundImage) {
+    var value = String(backgroundImage || '');
+
+    var match = value.match(/url\((['"]?)(.*?)\1\)/i);
+
+    return match && match[2] ? match[2] : '';
+  }
+
+  /*
+   * The DOM scan is expensive and send() can run several times
+   * while the customer types, so the result is cached for the
+   * page load.
+   */
+  var scannedImageUrl = null;
+
+  function scanDomForImage() {
+    if (scannedImageUrl !== null) {
+      return scannedImageUrl;
+    }
+
+    var ranked = [];
+
+    try {
+      var images = document.images || [];
+
+      for (var j = 0; j < images.length; j++) {
+        var image = images[j];
+
+        var imageUrl = image.currentSrc || image.src || '';
+
+        var imageMetadata = [
+          image.alt || '',
+          image.id || '',
+          image.className || '',
+          image.getAttribute
+            ? (image.getAttribute('data-testid') || '')
+            : ''
+        ].join(' ');
+
+        addImageCandidate(
+          ranked,
+          imageUrl,
+          image.naturalWidth || image.width || 0,
+          image.naturalHeight || image.height || 0,
+          imageMetadata
+        );
+      }
+    } catch (e) {}
+
+    try {
+      var elements = document.querySelectorAll('*');
+
+      var maxElements = Math.min(elements.length, 1500);
+
+      for (var k = 0; k < maxElements; k++) {
+        var element = elements[k];
+
+        var style =
+          window.getComputedStyle
+            ? window.getComputedStyle(element)
+            : null;
+
+        if (!style) {
+          continue;
+        }
+
+        var backgroundUrl =
+          firstBackgroundImageUrl(style.backgroundImage);
+
+        if (!backgroundUrl) {
+          continue;
+        }
+
+        var rect =
+          element.getBoundingClientRect
+            ? element.getBoundingClientRect()
+            : { width: 0, height: 0 };
+
+        var backgroundMetadata = [
+          element.id || '',
+          element.className || '',
+          element.getAttribute
+            ? (element.getAttribute('aria-label') || '')
+            : ''
+        ].join(' ');
+
+        addImageCandidate(
+          ranked,
+          backgroundUrl,
+          rect.width || 0,
+          rect.height || 0,
+          backgroundMetadata
+        );
+      }
+    } catch (e) {}
+
+    ranked.sort(function (a, b) {
+      return b.score - a.score;
+    });
+
+    scannedImageUrl = ranked.length ? ranked[0].url : '';
+
+    return scannedImageUrl;
+  }
+
+  function resolveImageUrl(item, eventId) {
+    var directCandidates = [
+      item.image_url,
+      item.item_image,
+      item.item_image_url,
+      item.thumbnail_url,
+      item.thumbnail,
+      item.image,
+      item.featured_image
+    ];
+
+    for (var i = 0; i < directCandidates.length; i++) {
+      var raw = directCandidates[i];
+      if (raw === undefined || raw === null || raw === '') continue;
+      // Preserve supported relative image paths; reject non-string and placeholder values.
+      if (typeof raw !== 'string' || /^(?:null|undefined)$/i.test(raw.trim())) {
+        diagnostic('THUMBNAIL_INVALID_OMITTED');
+        continue;
+      }
+      var directCandidate = validThumbnail(normalizeUrl(raw));
+      if (directCandidate) return directCandidate;
+      diagnostic('THUMBNAIL_INVALID_OMITTED');
+    }
+
+    var fetched = validThumbnail(thumbnailCache[clean(eventId)]);
+    if (fetched) return fetched;
+    return validThumbnail(scanDomForImage());
+  }
+
+  function resolveOptIn() {
+    var selectors = [
+      'input[type="checkbox"][name*="marketing"]',
+      'input[type="checkbox"][name*="newsletter"]',
+      'input[type="checkbox"][name*="opt"]',
+      'input[type="checkbox"][id*="marketing"]',
+      'input[type="checkbox"][id*="newsletter"]',
+      'input[type="checkbox"][id*="opt"]'
+    ];
+
+    for (var i = 0; i < selectors.length; i++) {
+      try {
+        var checkbox = document.querySelector(selectors[i]);
+
+        if (checkbox) {
+          return checkbox.checked === true;
+        }
+      } catch (e) {}
+    }
+
+    return false;
+  }
+
+  function buildPayload() {
+    var checkoutEntry = findCheckoutEntry();
+
+    if (!checkoutEntry) {
+      diagnostic('CHECKOUT_ENTRY_MISSING');
+
+      return null;
+    }
+
+    diagnostic('CHECKOUT_DETECTED');
+    var ecommerce = checkoutEntry.ecommerce || {};
+
+    var saleRef = first([
+      ecommerce.sale_ref,
+      checkoutEntry.sale_ref
+    ]);
+
+    if (!saleRef) {
+      diagnostic('SALE_REF_MISSING');
+
+      return null;
+    }
+
+    var items = checkoutItems(ecommerce);
+
+    var item = items[0] || {};
+
+    var eventId = resolveEventId(item);
+    var startAt = resolveStartAt(item);
+    var eventUrl = resolveEventUrl(item, eventId);
+
+    var eventName = first([
+      item.event_name,
+      item.item_name,
+      item.name
+    ]);
+
+    if (!eventId) {
+      diagnostic('EVENT_ID_MISSING');
+
+      return null;
+    }
+
+    if (!startAt) {
+      diagnostic('EVENT_START_INVALID');
+
+      return null;
+    }
+
+    if (!eventUrl) {
+      diagnostic('EVENT_URL_INVALID');
+
+      return null;
+    }
+
+    if (!eventName) {
+      diagnostic('EVENT_NAME_MISSING');
+
+      return null;
+    }
+
+    var userData =
+      checkoutEntry.user_data ||
+      ecommerce.user_data ||
+      {};
+
+    var visibleEmail =
+      field('input[type="email"], input[name*="email"]');
+
+    var email =
+      isEmail(visibleEmail)
+        ? visibleEmail
+        : first([
+            ecommerce.email,
+            ecommerce.customer_email,
+            checkoutEntry.email,
+            checkoutEntry.customer_email,
+            userData.email,
+            userData.email_address
+          ]);
+
+    /*
+     * EDIT 7
+     */
+    if (!isEmail(email)) {
+      diagnostic('EMAIL_NOT_READY');
+
+      return null;
+    }
+
+    var firstName = first([
+      field('input[name*="first"], input[placeholder*="First"]'),
+      ecommerce.first_name,
+      ecommerce.customer_first_name,
+      checkoutEntry.first_name,
+      userData.first_name
+    ]);
+
+    var lastName = first([
+      field('input[name*="last"], input[placeholder*="Last"]'),
+      ecommerce.last_name,
+      ecommerce.customer_last_name,
+      checkoutEntry.last_name,
+      userData.last_name
+    ]);
+
+    var event = {
+      event_id: eventId,
+      name: eventName,
+      event_url: eventUrl,
+      start_at: startAt
+    };
+
+    var timezone = first([
+      item.timezone,
+      item.event_timezone,
+      item.item_timezone,
+      ecommerce.timezone,
+      checkoutEntry.timezone
+    ]);
+
+    if (timezone) {
+      event.timezone = timezone;
+    }
+
+    var endAt = first([
+      item.end_at,
+      item.event_end_at,
+      item.item_end_at
+    ]);
+
+    if (endAt && isIsoDateTime(endAt)) {
+      event.end_at = endAt;
+    }
+
+    var imageUrl = resolveImageUrl(item, eventId);
+
+    if (imageUrl) {
+      event.thumbnail_url = imageUrl;
+    } else {
+      diagnostic('THUMBNAIL_MISSING');
+    }
+
+    /*
+     * EDIT 3
+     *
+     * item.city / item.country on the EU storefront carry the
+     * STOREFRONT REGION ("Europe" / "EU"), not the venue.
+     */
+    var venueName = first([
+      item.venue_name,
+      item.event_venue,
+      item.location_name
+    ]);
+
+    var venueCity = first([
+      item.venue_city,
+      item.location_city
+    ]);
+
+    var venueCountry = first([
+      item.venue_country,
+      item.location_country
+    ]);
+
+    if (/^(eu|europe)$/i.test(venueCity)) {
+      venueCity = '';
+    }
+
+    if (/^(eu|europe)$/i.test(venueCountry)) {
+      venueCountry = '';
+    }
+
+    if (venueName || venueCity || venueCountry) {
+      event.venue = {};
+
+      if (venueName) {
+        event.venue.name = venueName;
+      }
+
+      if (venueCity) {
+        event.venue.city = venueCity;
+      }
+
+      if (venueCountry) {
+        event.venue.country = venueCountry;
+      }
+    }
+
+    var normalizedItems =
+      items.map(function (currentItem, index) {
+        currentItem = currentItem || {};
+
+        return {
+          item_id: first([
+            currentItem.ticket_id,
+            currentItem.tier_id,
+            currentItem.item_variant_id,
+            currentItem.item_id,
+            'item_' + (index + 1)
+          ]),
+
+          tier_id:
+            first([
+              currentItem.tier_id,
+              currentItem.item_variant_id
+            ]) || undefined,
+
+          tier_name: first([
+            currentItem.tier_name,
+            currentItem.item_variant,
+            currentItem.ticket_type,
+            currentItem.item_name,
+            'General Admission'
+          ]),
+
+          price: getPrice(currentItem),
+
+          quantity: positiveQuantity(
+            currentItem.quantity || currentItem.qty
+          ),
+
+          status: 'started'
+        };
+      });
+
+    if (!normalizedItems.length) {
+      normalizedItems = [
+        {
+          item_id: eventId,
+          tier_name: eventName,
+          price: numberOrZero(ecommerce.value),
+          quantity: 1,
+          status: 'started'
+        }
+      ];
+    }
+
+    var previous = readCheckout(saleRef);
+    var existingCreatedAt = previous ? clean(previous.data.hive_created_at) : '';
+
+    var createdAt =
+      existingCreatedAt
+        ? existingCreatedAt
+        : new Date().toISOString();
+
+    var optIn = resolveOptIn();
+
+    var payload = {
+      status: 'started',
+
+      order_id: saleRef,
+
+      event: event,
+
+      user: {
+        email: email,
+
+        first_name: firstName || undefined,
+
+        last_name: lastName || undefined,
+
+        is_email_opt_in: optIn
+      },
+
+      items: normalizedItems,
+
+      value: numberOrZero(ecommerce.value),
+
+      created_at: createdAt
+    };
+
+    /*
+     * EDIT 1 (attach + persist for the purchase tag).
+     */
+    var currency = resolveCurrency([
+      ecommerce.currency,
+      ecommerce.currency_code,
+      checkoutEntry.currency,
+      checkoutEntry.currency_code,
+      item.currency,
+      item.currency_code
+    ]);
+
+    if (currency) {
+      payload.currency = currency;
+    } else {
+      diagnostic('CURRENCY_MISSING');
+    }
+
+    saveCheckout(payload);
+    return payload;
+  }
+
+  var sendingSignature = '';
+  var retryCount = 0;
+
+  function signatureFor(payload) {
+    var user = payload.user || {};
+    var event = payload.event || {};
+    var items = payload.items || [];
+
+    /*
+     * Only changes that materially affect the started checkout
+     * should trigger another API update.
+     *
+     * Deliberately excluded: name typing, event URL, start time,
+     * timezone, thumbnail.
+     */
+    var cartSignature =
+      items.map(function (item) {
+        item = item || {};
+
+        return [
+          clean(item.item_id),
+          clean(item.tier_id),
+          numberOrZero(item.price),
+          positiveQuantity(item.quantity)
+        ].join('~');
+      }).join('||');
+
+    return [
+      clean(payload.order_id),
+      clean(user.email).toLowerCase(),
+
+      user.is_email_opt_in === true ? '1' : '0',
+
+      clean(event.event_id),
+
+      numberOrZero(payload.value),
+
+      clean(payload.currency),
+
+      cartSignature
+    ].join('|');
+  }
+
+  /*
+   * Peek at the event before building the full payload, so the
+   * image lookup can run first and the thumbnail is present on
+   * the very first send.
+   */
+  function peekEvent() {
+    try {
+      var entry = findCheckoutEntry();
+
+      if (!entry) {
+        return {};
+      }
+
+      var items = checkoutItems(entry.ecommerce || {});
+
+      var item = items[0] || {};
+
+      var eventId = resolveEventId(item);
+
+      return {
+        eventId: eventId,
+        eventUrl: resolveEventUrl(item, eventId)
+      };
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function performSend() {
+    var payload;
+
+    try {
+      payload = buildPayload();
+    } catch (error) {
+      diagnostic('PAYLOAD_ERROR');
+
+      return;
+    }
+
+    if (!payload) {
+      return;
+    }
+
+    var signature = signatureFor(payload);
+
+    var successfulSignature =
+      clean(sessionGet('hive_last_started_signature'));
+
+    if (
+      signature === sendingSignature ||
+      signature === successfulSignature
+    ) {
+      diagnostic('DUPLICATE_SKIPPED');
+      return;
+    }
+
+    sendingSignature = signature;
+
+    diagnostic('SUBMITTING', undefined, undefined, payload);
+
+    fetch(ENDPOINT, {
+      method: 'POST',
+
+      headers: {
+        'Content-Type': 'application/json'
+      },
+
+      body: JSON.stringify(payload),
+
+      keepalive: true,
+
+      mode: 'cors'
+    })
+      .then(function (response) {
+        return response.text().then(function (text) {
+          var responseBody = text;
+
+          try {
+            responseBody = text ? JSON.parse(text) : null;
+          } catch (e) {}
+
+          if (!response.ok) {
+            var error =
+              new Error(
+                'Collector returned HTTP ' + response.status
+              );
+
+            error.status = response.status;
+            error.requestId = responseRequestId(responseBody);
+
+            throw error;
+          }
+
+          retryCount = 0;
+
+          sessionPut('hive_last_started_signature', signature);
+
+          sessionPut(
+            'hive_last_started_at',
+            new Date().toISOString()
+          );
+
+          diagnostic('COLLECTOR_ACCEPTED', response.status, responseRequestId(responseBody));
+        });
+      })
+      .catch(function (error) {
+        diagnostic('COLLECTOR_FAILED', error.status, error.requestId);
+
+        /*
+         * NOTE: this only retries a 429 returned by the
+         * COLLECTOR. Rate limits returned by Hive to the
+         * collector are invisible here and must be retried
+         * server-side.
+         */
+        if (error.status === 429 && retryCount < 2) {
+          retryCount += 1;
+
+          setTimeout(send, 6000 * retryCount);
+        }
+      })
+      .then(function () {
+        sendingSignature = '';
+      });
+  }
+
+  function send() {
+    var peeked = peekEvent();
+
+    ensureThumbnail(
+      peeked.eventId,
+      peeked.eventUrl,
+      performSend
+    );
+  }
+
   var timer;
-  function schedule() { clearTimeout(timer); timer = setTimeout(send, 1400); }
 
-  document.addEventListener('input', schedule, true);
-  document.addEventListener('change', schedule, true);
-  document.addEventListener('blur', schedule, true);
+  function scheduleSend(delay) {
+    clearTimeout(timer);
 
-  function initialCheck() { if (getEmail()) send(); }
-  if (document.readyState !== 'loading') initialCheck();
-  document.addEventListener('DOMContentLoaded', initialCheck);
-  [600, 1500, 3000].forEach(function (ms) { setTimeout(initialCheck, ms); });
+    timer = setTimeout(send, delay);
+  }
 
-  // 6. AUTOFILL SUPPORT
-  var style = document.createElement('style');
-  style.textContent =
-    '@keyframes hiveAutofillStart { from { opacity: 0.99; } to { opacity: 1; } }' +
-    'input:-webkit-autofill { animation-name: hiveAutofillStart; animation-duration: 0.001s; }';
-  document.head.appendChild(style);
-  document.addEventListener('animationstart', function (e) {
-    if (e.animationName === 'hiveAutofillStart') schedule();
-  }, true);
+  scheduleSend(2500);
 
+  document.addEventListener(
+    'input',
+    function (event) {
+      var target = event && event.target;
+
+      if (
+        target &&
+        target.matches &&
+        target.matches(
+          'input[type="email"], input[name*="email"]'
+        )
+      ) {
+        scheduleSend(8000);
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    'focusout',
+    function (event) {
+      var target = event && event.target;
+
+      if (
+        target &&
+        target.matches &&
+        target.matches(
+          'input[type="email"], input[name*="email"]'
+        )
+      ) {
+        scheduleSend(700);
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    'change',
+    function () {
+      scheduleSend(1500);
+    },
+    true
+  );
 })();
 </script>

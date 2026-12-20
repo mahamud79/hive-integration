@@ -1,0 +1,96 @@
+// Phase 2B offline integration diagnostics. All DOM, timers, storage and fetch are mocked.
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+const root = process.argv[2] || 'gtm';
+function script(file) {
+  const html = fs.readFileSync(path.join(root,file),'utf8');
+  const parts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+  assert.equal(parts.length,1);
+  return new vm.Script(parts[0][1], {filename:file});
+}
+const checkout=script('checkout-started.html'), purchase=script('placed-order.html');
+const A='SYNTHETIC-A', B='SYNTHETIC-B';
+const id='12345678-1234-4234-8234-123456789abc';
+const url='https://us.bingoloco.com/shop/synthetic-a?slot_id=slot-a';
+const start='2027-02-26T19:00:00-05:00';
+const email='a@example.invalid';
+const key=o=>'hive_checkout_v2:'+encodeURIComponent(o);
+const evt={event_id:id,name:'Synthetic A',event_url:url,start_at:start};
+const item={ticketed_event_id:id,item_id:'ticket-a',item_name:'Synthetic A',event_url:url,start_at:start,price:35,quantity:2,slot_id:'slot-a'};
+function entry(order=A, event='purchase') {
+  return {event,ecommerce:{sale_ref:order,email:order===A?email:'b@example.invalid',currency:order===A?'USD':'GBP',value:70,items:[{...item}]}};
+}
+function sparse(order=A) {
+  const e=entry(order);
+  delete e.ecommerce.email;delete e.ecommerce.currency;
+  delete e.ecommerce.items[0].event_url;delete e.ecommerce.items[0].start_at;
+  return e;
+}
+const store=(seed={})=>{
+  const m=new Map(Object.entries(seed));
+  return {getItem:k=>m.get(k)??null,setItem:(k,v)=>m.set(k,String(v)),removeItem:k=>m.delete(k),keys:()=>[...m.keys()]};
+};
+const legacy={hive_order_id:A,hive_email:'legacy@example.invalid',hive_event:JSON.stringify(evt),hive_opt_in:'true',hive_currency:'GBP'};
+const snap=(order=A,fields={})=>JSON.stringify({version:2,saved_at:Date.now(),hive_order_id:order,hive_event:JSON.stringify(evt),hive_email:email,hive_first:'Synthetic',hive_last:'Buyer',hive_opt_in:'true',hive_currency:'USD',hive_created_at:'2026-12-19T12:00:00Z',...fields});
+const flush=()=>new Promise(r=>setImmediate(r));
+function browser({local=store(),session=store(),status=202,hook,checkbox=false,referrer=''}={}) {
+  const calls=[];
+  async function run(s,e) {
+    const timers=new Map();let seq=0;
+    const sandbox={window:{dataLayer:[e],location:{origin:'https://us.bingoloco.com'}},
+      localStorage:local,sessionStorage:session,URL,
+      document:{referrer,images:[],querySelectorAll:()=>[],querySelector:sel=>sel.includes('checkbox')?{checked:checkbox}:null,addEventListener(){}},
+      console:{log(){},warn(){},error(){}},
+      setTimeout:(fn,ms)=>{const n=++seq;timers.set(n,fn);return n;},clearTimeout:n=>timers.delete(n),
+      fetch:async (u,o)=>{
+        if(o.method==='GET') return {ok:true,status:200,text:async()=>''};
+        assert.equal(u,'https://hive-collector.onrender.com/collect/order');
+        assert.equal(o.method,'POST');
+        calls.push(JSON.parse(o.body));
+        if(hook) hook(session,local);
+        return {ok:status>=200&&status<300,status,text:async()=> '{}'};
+      }};
+    const ctx=vm.createContext(sandbox,{codeGeneration:{strings:false,wasm:false}});
+    s.runInContext(ctx,{timeout:1000});
+    for(let i=0;i<12;i++){
+      const pending=[...timers.entries()];
+      for(const [n,f] of pending){if(timers.has(n)){timers.delete(n);f();await flush();}}
+      await flush();if(!timers.size)break;
+    }
+    await flush();
+  }
+  return {local,session,calls,run,checkout:e=>run(checkout,e),purchase:e=>run(purchase,e)};
+}
+const cases=[];
+const add=(n,f)=>cases.push([n,f]);
+add('complete-purchase-without-storage',async()=>{const x=browser();await x.purchase(entry());assert.equal(x.calls.length,1);assert.equal(x.calls[0].items[0].quantity,2);});
+add('checkout-writes-single-booking-snapshot',async()=>{const x=browser({checkbox:true});await x.checkout(entry(A,'begin_checkout'));assert.equal(x.calls.length,1);const d=JSON.parse(x.session.getItem(key(A)));assert.equal(d.hive_order_id,A);assert.equal(d.hive_email,email);assert.equal(d.hive_currency,'USD');assert.equal(d.hive_opt_in,'true');assert.equal(JSON.parse(d.hive_event).event_url,url);for(const k of Object.keys(legacy)) assert.equal(x.local.getItem(k),null);assert.equal(x.local.getItem('hive_last_started_signature'),null);});
+add('checkout-to-sparse-purchase',async()=>{const x=browser({checkbox:true});await x.checkout(entry(A,'begin_checkout'));await x.purchase(sparse());assert.equal(x.calls.length,2);const p=x.calls[1];assert.equal(p.order_id,A);assert.equal(p.user.email,email);assert.equal(p.user.is_email_opt_in,true);assert.equal(p.currency,'USD');assert.equal(p.event.start_at,start);assert.equal(x.session.getItem(key(A)),null);});
+add('shared-event-page-overwrite-ignored',async()=>{const x=browser();await x.checkout(entry(A,'begin_checkout'));x.local.setItem('hive_event',JSON.stringify({...evt,event_url:url.replace('slot-a','other'),start_at:'2027-02-28T19:00:00-05:00'}));await x.purchase(sparse());assert.equal(x.calls.length,2);assert.equal(x.calls[1].event.event_url,url);assert.ok(x.local.getItem('hive_event'));});
+add('two-bookings-same-tab-isolated',async()=>{const x=browser();await x.checkout(entry(A,'begin_checkout'));const b=entry(B,'begin_checkout');b.ecommerce.items[0].event_url=url.replace('slot-a','slot-b');b.ecommerce.items[0].slot_id='slot-b';await x.checkout(b);const e=sparse();await x.purchase(e);assert.equal(x.calls.length,3);assert.equal(x.calls[2].user.email,email);assert.equal(x.calls[2].currency,'USD');assert.ok(x.session.getItem(key(B)));assert.equal(x.session.getItem(key(A)),null);});
+add('different-tabs-no-shared-private-context',async()=>{const local=store(legacy), x=browser({local}), y=browser({local});await x.checkout(entry(A,'begin_checkout'));await y.purchase(sparse());assert.equal(y.calls.length,0);assert.ok(x.session.getItem(key(A)));});
+add('legacy-data-never-used',async()=>{const x=browser({local:store(legacy)});await x.purchase(sparse());assert.equal(x.calls.length,0);assert.equal(x.local.getItem('hive_email'),legacy.hive_email);});
+add('complete-purchase-ignores-legacy-customer',async()=>{const x=browser({local:store(legacy)});const e=entry();delete e.ecommerce.currency;await x.purchase(e);assert.equal(x.calls.length,1);assert.equal(x.calls[0].user.email,email);assert.equal(x.calls[0].user.is_email_opt_in,undefined);assert.equal(x.calls[0].currency,undefined);});
+add('expired-snapshot-aborts-and-removes',async()=>{const x=browser({session:store({[key(A)]:snap(A,{saved_at:Date.now()-7*3600000})})});await x.purchase(sparse());assert.equal(x.calls.length,0);assert.equal(x.session.getItem(key(A)),null);});
+add('wrong-embedded-booking-id-rejected',async()=>{const x=browser({session:store({[key(A)]:snap(B)})});await x.purchase(sparse());assert.equal(x.calls.length,0);});
+add('malformed-snapshot-does-not-crash',async()=>{const x=browser({session:store({[key(A)]:'broken-json'})});await x.purchase(entry());assert.equal(x.calls.length,1);});
+add('422-preserves-snapshot',async()=>{const raw=snap();const x=browser({session:store({[key(A)]:raw}),status:422});await x.purchase(sparse());assert.equal(x.calls.length,1);assert.equal(x.session.getItem(key(A)),raw);assert.equal(x.session.getItem('hive_purchase_status_'+A),null);});
+add('late-success-preserves-updated-snapshot',async()=>{const raw=snap(A,{hive_email:'changed@example.invalid'});const x=browser({session:store({[key(A)]:snap()}),hook:s=>s.setItem(key(A),raw)});await x.purchase(sparse());assert.equal(x.calls.length,1);assert.equal(x.session.getItem(key(A)),raw);});
+add('same-tab-dedup',async()=>{const x=browser({session:store({[key(A)]:snap()})});await x.purchase(entry());await x.purchase(entry());assert.equal(x.calls.length,1);});
+add('snapshot-customer-mismatch',async()=>{const x=browser({session:store({[key(A)]:snap(A,{hive_email:'other@example.invalid'})})});await x.purchase(entry());assert.equal(x.calls.length,1);assert.equal(x.calls[0].user.is_email_opt_in,undefined);assert.equal(x.calls[0].user.first_name,undefined);});
+add('snapshot-slot-conflict',async()=>{const x=browser({session:store({[key(A)]:snap(A,{hive_event:JSON.stringify({...evt,event_url:url.replace('slot-a','old')})})})});await x.purchase(entry());assert.equal(x.calls[0].event.event_url,url);assert.equal(x.calls[0].user.is_email_opt_in,undefined);});
+add('checkout-url-cache-wrong-occurrence-rejected',async()=>{const x=browser({local:store({hive_event:JSON.stringify({...evt,start_at:'2027-02-25T19:00:00-05:00'})})});const e=entry(A,'begin_checkout');delete e.ecommerce.items[0].event_url;await x.checkout(e);assert.equal(x.calls.length,0);});
+add('checkout-url-cache-exact-occurrence',async()=>{const x=browser({local:store({hive_event:JSON.stringify(evt)})});const e=entry(A,'begin_checkout');delete e.ecommerce.items[0].event_url;await x.checkout(e);assert.equal(x.calls.length,1);assert.equal(x.calls[0].event.event_url,url);});
+add('checkout-url-cache-wrong-slot-rejected',async()=>{const x=browser({local:store({hive_event:JSON.stringify({...evt,event_url:url.replace('slot-a','other')})})});const e=entry(A,'begin_checkout');delete e.ecommerce.items[0].event_url;await x.checkout(e);assert.equal(x.calls.length,0);});
+add('phase1-email-qty-products-regression',async()=>{const x=browser();const e=entry();delete e.ecommerce.email;e.userEmail=email;e.ecommerce.products=e.ecommerce.items;delete e.ecommerce.items;delete e.ecommerce.products[0].quantity;e.ecommerce.products[0].qty=6;e.ecommerce.products[0].price=0;e.ecommerce.value=0;await x.purchase(e);assert.equal(x.calls.length,1);assert.equal(x.calls[0].user.email,email);assert.equal(x.calls[0].items[0].quantity,6);assert.equal(x.calls[0].items[0].price,0);assert.equal(x.calls[0].value,0);});
+add('transaction-id-only-still-rejected',async()=>{const x=browser({session:store({[key(A)]:snap()})});const e=entry();delete e.ecommerce.sale_ref;e.ecommerce.transaction_id=A;await x.purchase(e);assert.equal(x.calls.length,0);});
+add('separate-date-time-still-unresolved',async()=>{const x=browser();const e=entry();delete e.ecommerce.items[0].start_at;e.ecommerce.items[0].item_date='2027-02-26';e.ecommerce.items[0].item_time='19:00';await x.purchase(e);assert.equal(x.calls.length,0);});
+add('same-booking-new-currency-unknown-not-inherited',async()=>{const x=browser();await x.checkout(entry(A,'begin_checkout'));const e=entry(A,'begin_checkout');delete e.ecommerce.currency;await x.checkout(e);const d=JSON.parse(x.session.getItem(key(A)));assert.equal(d.hive_currency,'');const p=entry();delete p.ecommerce.currency;await x.purchase(p);assert.equal(x.calls.at(-1).currency,undefined);});
+add('unknown-consent-omitted-after-checkout',async()=>{const x=browser();await x.checkout(entry(A,'begin_checkout'));await x.purchase(sparse());assert.equal(x.calls[1].user.is_email_opt_in,undefined);});
+add('session-storage-denied-complete-purchase-still-works',async()=>{const denied={getItem(){throw Error('denied')},setItem(){throw Error('denied')},removeItem(){throw Error('denied')}};const x=browser({session:denied});await x.purchase(entry());assert.equal(x.calls.length,1);});
+let passed=0,failed=0;
+for(const [name,run] of cases){try{await run();console.log('PASS: '+name);passed++;}catch(e){console.error('FAIL: '+name+' '+e.stack);failed++;}}
+console.log(JSON.stringify({mode:'phase2b',passed,failed,realNetworkRequests:0},null,2));
+if(failed)process.exitCode=1;
