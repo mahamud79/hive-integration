@@ -7,6 +7,7 @@
 // Render: npm start      (uses the platform's environment variables)
 
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { URL } from 'node:url';
 
 import {
@@ -398,6 +399,75 @@ async function exchangeCodeForTokens(
 // which retries 429s with backoff and survives restarts.
 // -------------------------------------------------------
 
+// Collector-only structured diagnostics. Never serialize raw payloads or errors.
+const VALIDATION_REASONS = new Map(Object.entries({
+  "Request body too large": "BODY_TOO_LARGE",
+  "Invalid JSON body": "INVALID_JSON",
+  "event object is required": "EVENT_REQUIRED",
+  "event.name is required": "EVENT_NAME_REQUIRED",
+  "event.name is required to map the order": "EVENT_NAME_REQUIRED",
+  "event.start_at is required": "EVENT_START_REQUIRED",
+  "event.start_at must be a valid ISO 8601 date": "EVENT_START_INVALID",
+  "event.start_at is required or must be resolvable from event date, showtime and timezone": "EVENT_START_INVALID",
+  "event date is not a valid calendar date": "EVENT_DATE_INVALID",
+  "event.timezone must be a valid IANA timezone": "EVENT_TIMEZONE_INVALID",
+  "event local time does not exist in the supplied timezone (possible daylight-saving transition)": "EVENT_LOCAL_TIME_INVALID",
+  "event.end_at must be a valid ISO 8601 date": "EVENT_END_INVALID",
+  "event.url is required. GTM must send the full event page URL.": "EVENT_URL_REQUIRED",
+  "event.url must be a valid absolute URL": "EVENT_URL_INVALID",
+  "event.url must use HTTP or HTTPS": "EVENT_URL_INVALID",
+  "event.url must be the full individual event URL, not the generic experiences page": "EVENT_URL_GENERIC",
+  "event.thumbnail_url must be a valid absolute URL": "THUMBNAIL_INVALID",
+  "event.thumbnail_url must use HTTP or HTTPS": "THUMBNAIL_INVALID",
+  "status must be one of: started, completed, cancelled, pending, partial_payment": "ORDER_STATUS_INVALID",
+  "order_id is required": "ORDER_ID_REQUIRED",
+  "user.email or user.phone_number is required": "CUSTOMER_ID_REQUIRED",
+  "user.email must be a string": "EMAIL_INVALID",
+  "user.email is not a valid email address": "EMAIL_INVALID",
+  "items require a non-negative price and a positive integer quantity": "ITEM_PRICE_QUANTITY_INVALID",
+  "Duplicate item_id describes different ticket tiers, prices, or statuses; send distinct stable ticket-line IDs": "ITEM_ID_CONFLICT",
+  "Combined item quantity exceeds the supported integer range": "ITEM_QUANTITY_RANGE",
+  "currency must be a three-letter ISO 4217 code": "CURRENCY_INVALID",
+  "value must be a finite, non-negative order total": "ORDER_VALUE_INVALID",
+  "ticket line total exceeds the supported monetary range": "ITEM_TOTAL_RANGE"
+}));
+const DIAGNOSTIC_STATUSES = new Set(['started', 'completed', 'cancelled', 'pending', 'partial_payment']);
+function validationDiagnostic(error) {
+  const message = error.message;
+  const reason = VALIDATION_REASONS.get(message);
+  return reason ? { reason, message } : { reason: 'VALIDATION_REJECTED', message: 'Invalid collection payload' };
+}
+function collectionSummary(payload, route) {
+  const row = payload && typeof payload === 'object' ? payload : {};
+  const event = route === '/collect/event' ? (row.event || row) : (row.event || {});
+  const user = row.user || {};
+  const present = value => typeof value === 'string' && value.trim().length > 0;
+  return {
+    order_status: DIAGNOSTIC_STATUSES.has(row.status) ? row.status : 'unknown',
+    order_id_present: present(row.order_id),
+    email_present: present(user.email),
+    phone_present: present(user.phone_number),
+    event_id_present: present(event.event_id) || present(event.product_id),
+    event_name_present: present(event.name),
+    event_start_present: present(event.start_at),
+    event_url_present: present(event.event_url) || present(event.url),
+    thumbnail_present: present(event.thumbnail_url) || present(event.image_url),
+    item_lines: Array.isArray(row.items) ? row.items.length : 0,
+    currency_present: present(row.currency),
+  };
+}
+function collectorDiagnostic(requestId, route, outcome, status, summary, extra = {}) {
+  // All values are generated or allowlisted here or at fixed call sites below.
+  console.log('COLLECTOR_DIAGNOSTIC ' + JSON.stringify({
+    request_id: requestId, route, outcome, http_status: status,
+    ...(summary || {}), ...extra,
+  }));
+}
+function safeJobId(value) {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value : undefined;
+}
+
 async function pushInline(event, order) {
   const eventRes = await pushEvents([event]);
   const orderRes = await pushOrders([order]);
@@ -411,7 +481,7 @@ async function pushInline(event, order) {
   };
 }
 
-async function handleOrder(payload) {
+async function handleOrder(payload, requestId) {
   const event = buildEventPayload(payload.event);
   const order = buildOrderPayload(payload);
 
@@ -434,15 +504,13 @@ async function handleOrder(payload) {
      * Redis unreachable or over quota. Trying Hive directly is
      * better than dropping a paid order on the floor.
      */
-    console.error(
-      'Enqueue failed, pushing inline: ' + err.message
-    );
+    collectorDiagnostic(requestId, '/collect/order', 'queue_fallback', null, null, { reason: 'ENQUEUE_FAILED' });
 
     return pushInline(event, order);
   }
 }
 
-async function handleEvent(payload) {
+async function handleEvent(payload, requestId) {
   const event = buildEventPayload(payload.event || payload);
 
   if (!queueEnabled) {
@@ -464,9 +532,7 @@ async function handleEvent(payload) {
       job_id: jobId,
     };
   } catch (err) {
-    console.error(
-      'Enqueue failed, pushing inline: ' + err.message
-    );
+    collectorDiagnostic(requestId, '/collect/event', 'queue_fallback', null, null, { reason: 'ENQUEUE_FAILED' });
 
     const response = await pushEvents([event]);
 
@@ -820,84 +886,52 @@ const server =
             '/collect/event'
         )
       ) {
+        const requestId = randomUUID();
+        let summary = null;
         const requestOrigin = req.headers.origin;
         if (!originAllowed(requestOrigin)) {
-          return sendJson(res, 403, { error: 'Forbidden', message: 'Origin not allowed' });
+          collectorDiagnostic(requestId, reqPath, 'rejected', 403, null, { reason: 'ORIGIN_NOT_ALLOWED' });
+          return sendJson(res, 403, { error: 'Forbidden', message: 'Origin not allowed', request_id: requestId });
         }
         const clientIp = getClientIp(req);
         if (rateLimitExceeded(clientIp)) {
-          return sendJson(res, 429, { error: 'RateLimitExceeded', message: 'Too many collection requests' });
+          collectorDiagnostic(requestId, reqPath, 'rejected', 429, null, { reason: 'RATE_LIMITED' });
+          return sendJson(res, 429, { error: 'RateLimitExceeded', message: 'Too many collection requests', request_id: requestId });
         }
         try {
-          const payload =
-            await readJsonBody(
-              req
-            );
-
-          const result =
-            reqPath ===
-              '/collect/order'
-              ? await handleOrder(
-                  payload
-                )
-              : await handleEvent(
-                  payload
-                );
-
-          return sendJson(
-            res,
-            202,
-            {
-              accepted: true,
-              ...result,
-            }
-          );
+          const payload = await readJsonBody(req);
+          summary = collectionSummary(payload, reqPath);
+          const result = reqPath === '/collect/order'
+            ? await handleOrder(payload, requestId)
+            : await handleEvent(payload, requestId);
+          collectorDiagnostic(requestId, reqPath, 'accepted', 202, summary, {
+            delivery: result.queued ? 'queued' : 'inline',
+            job_id: safeJobId(result.job_id),
+          });
+          return sendJson(res, 202, {
+            accepted: true,
+            ...result,
+            request_id: requestId,
+          });
         } catch (error) {
-          if (
-            error instanceof
-            ValidationError
-          ) {
-            return sendJson(
-              res,
-              422,
-              {
-                error:
-                  'ValidationError',
-
-                message:
-                  error.message,
-              }
-            );
+          if (error instanceof ValidationError) {
+            const diagnostic = validationDiagnostic(error);
+            collectorDiagnostic(requestId, reqPath, 'rejected', 422, summary, { reason: diagnostic.reason });
+            return sendJson(res, 422, {
+              error: 'ValidationError',
+              message: diagnostic.message,
+              request_id: requestId,
+            });
           }
-
-          const status =
-            error.status &&
-            error.status >= 400 &&
-            error.status < 600
-              ? error.status
-              : 502;
-
-          console.error(
-            'Collector error:',
-            error.message,
-            error.response || ''
-          );
-
-          return sendJson(
-            res,
-            status,
-            {
-              error:
-                'UpstreamError',
-
-              message:
-                error.message,
-
-              details:
-                error.response ||
-                null,
-            }
-          );
+          const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+            ? error.status : 502;
+          collectorDiagnostic(requestId, reqPath, 'failed', status, summary, { reason: 'UPSTREAM_ERROR' });
+          return sendJson(res, status, {
+            error: 'UpstreamError',
+            message: 'Collection request failed',
+            details: null,
+            request_id: requestId,
+          });
         }
       }
 
