@@ -316,9 +316,11 @@
   var ecommerce = purchaseEntry.ecommerce || {};
 
   var items =
-    ecommerce.items && ecommerce.items.length
+    Array.isArray(ecommerce.items) && ecommerce.items.length
       ? ecommerce.items
-      : [];
+      : Array.isArray(ecommerce.products) && ecommerce.products.length
+        ? ecommerce.products
+        : [];
 
   var firstItem = items[0] || {};
 
@@ -405,6 +407,8 @@
     purchaseEntry.customer_email,
     userData.email,
     userData.email_address,
+    typeof purchaseEntry.userEmail === 'string' ? purchaseEntry.userEmail : '',
+    typeof ecommerce.userEmail === 'string' ? ecommerce.userEmail : '',
     load('hive_email'),
     inputValue('input[type="email"]')
   ]);
@@ -453,7 +457,11 @@
 
         price: numberOrZero(item.price),
 
-        quantity: positiveQuantity(item.quantity),
+        quantity: positiveQuantity(
+          item.quantity === undefined || item.quantity === null || item.quantity === ''
+            ? item.qty
+            : item.quantity
+        ),
 
         status: 'completed'
       };
