@@ -27,6 +27,26 @@
 (function () {
   'use strict';
 
+  // Local console diagnostics only. No telemetry or raw customer data.
+  function diagnostic(code, status, requestId, summary) {
+    var record = { tag: 'checkout', code: code };
+    if (typeof status === 'number' && status % 1 === 0 && status >= 100 && status <= 599) record.http_status = status;
+    if (typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) record.request_id = requestId;
+    if (summary) {
+      record.order_id_present = !!summary.order_id;
+      record.email_present = !!(summary.user && summary.user.email);
+      record.event_id_present = !!(summary.event && summary.event.event_id);
+      record.thumbnail_present = !!(summary.event && summary.event.thumbnail_url);
+      record.item_lines = Array.isArray(summary.items) ? summary.items.length : 0;
+    }
+    try { console.log('HIVE_BROWSER_DIAGNOSTIC ' + JSON.stringify(record)); } catch (e) {}
+  }
+
+  function responseRequestId(body) {
+    return body && typeof body === 'object' ? body.request_id : undefined;
+  }
+
+
   if (window.__hiveCheckoutStartedApiInstalled) {
     return;
   }
@@ -683,10 +703,7 @@
     }
 
     if (!isSameOrigin(eventUrl)) {
-      console.warn(
-        'Hive Checkout Started API: event page is a different origin; skipping image lookup.',
-        eventUrl
-      );
+      diagnostic('IMAGE_CROSS_ORIGIN');
 
       thumbnailCache[id] = '';
 
@@ -747,10 +764,7 @@
           });
         })
         .catch(function (error) {
-          console.warn(
-            'Hive Checkout Started API: could not read event page image.',
-            error.message
-          );
+          diagnostic('IMAGE_LOOKUP_FAILED');
 
           thumbnailCache[id] = '';
 
@@ -1021,13 +1035,12 @@
     var checkoutEntry = findCheckoutEntry();
 
     if (!checkoutEntry) {
-      console.error(
-        'Hive Checkout Started API: begin_checkout ecommerce data was not found.'
-      );
+      diagnostic('CHECKOUT_ENTRY_MISSING');
 
       return null;
     }
 
+    diagnostic('CHECKOUT_DETECTED');
     var ecommerce = checkoutEntry.ecommerce || {};
 
     var saleRef = first([
@@ -1036,9 +1049,7 @@
     ]);
 
     if (!saleRef) {
-      console.error(
-        'Hive Checkout Started API: ecommerce.sale_ref is missing.'
-      );
+      diagnostic('SALE_REF_MISSING');
 
       return null;
     }
@@ -1058,39 +1069,25 @@
     ]);
 
     if (!eventId) {
-      console.error(
-        'Hive Checkout Started API: raw Easol event UUID is missing.',
-        item
-      );
+      diagnostic('EVENT_ID_MISSING');
 
       return null;
     }
 
     if (!startAt) {
-      console.error(
-        'Hive Checkout Started API: exact event start datetime is missing.',
-        item
-      );
+      diagnostic('EVENT_START_INVALID');
 
       return null;
     }
 
     if (!eventUrl) {
-      console.error(
-        'Hive Checkout Started API: valid event booking URL is missing.',
-        {
-          referrer: document.referrer,
-          item: item
-        }
-      );
+      diagnostic('EVENT_URL_INVALID');
 
       return null;
     }
 
     if (!eventName) {
-      console.error(
-        'Hive Checkout Started API: event name is missing.'
-      );
+      diagnostic('EVENT_NAME_MISSING');
 
       return null;
     }
@@ -1119,9 +1116,7 @@
      * EDIT 7
      */
     if (!isEmail(email)) {
-      console.warn(
-        'Hive Checkout Started API: no valid customer email yet; waiting.'
-      );
+      diagnostic('EMAIL_NOT_READY');
 
       return null;
     }
@@ -1176,9 +1171,7 @@
     if (imageUrl) {
       event.thumbnail_url = imageUrl;
     } else {
-      console.warn(
-        'Hive Checkout Started API: no event image found; Hive will show a placeholder.'
-      );
+      diagnostic('THUMBNAIL_MISSING');
     }
 
     /*
@@ -1325,9 +1318,7 @@
     if (currency) {
       payload.currency = currency;
     } else {
-      console.warn(
-        'Hive Checkout Started API: currency could not be resolved; payload sent without it.'
-      );
+      diagnostic('CURRENCY_MISSING');
     }
 
     saveCheckout(payload);
@@ -1411,10 +1402,7 @@
     try {
       payload = buildPayload();
     } catch (error) {
-      console.error(
-        'Hive Checkout Started API: payload error.',
-        error
-      );
+      diagnostic('PAYLOAD_ERROR');
 
       return;
     }
@@ -1432,15 +1420,13 @@
       signature === sendingSignature ||
       signature === successfulSignature
     ) {
+      diagnostic('DUPLICATE_SKIPPED');
       return;
     }
 
     sendingSignature = signature;
 
-    console.log(
-      'Hive Checkout Started API payload:',
-      payload
-    );
+    diagnostic('SUBMITTING', undefined, undefined, payload);
 
     fetch(ENDPOINT, {
       method: 'POST',
@@ -1470,7 +1456,7 @@
               );
 
             error.status = response.status;
-            error.responseBody = responseBody;
+            error.requestId = responseRequestId(responseBody);
 
             throw error;
           }
@@ -1484,19 +1470,11 @@
             new Date().toISOString()
           );
 
-          console.log(
-            'Hive Checkout Started API succeeded:',
-            response.status,
-            responseBody
-          );
+          diagnostic('COLLECTOR_ACCEPTED', response.status, responseRequestId(responseBody));
         });
       })
       .catch(function (error) {
-        console.error(
-          'Hive Checkout Started API failed:',
-          error.message,
-          error.responseBody || ''
-        );
+        diagnostic('COLLECTOR_FAILED', error.status, error.requestId);
 
         /*
          * NOTE: this only retries a 429 returned by the

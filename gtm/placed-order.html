@@ -17,6 +17,26 @@
 (function () {
   'use strict';
 
+  // Local console diagnostics only. No telemetry or raw customer data.
+  function diagnostic(code, status, requestId, summary) {
+    var record = { tag: 'purchase', code: code };
+    if (typeof status === 'number' && status % 1 === 0 && status >= 100 && status <= 599) record.http_status = status;
+    if (typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) record.request_id = requestId;
+    if (summary) {
+      record.order_id_present = !!summary.order_id;
+      record.email_present = !!(summary.user && summary.user.email);
+      record.event_id_present = !!(summary.event && summary.event.event_id);
+      record.thumbnail_present = !!(summary.event && summary.event.thumbnail_url);
+      record.item_lines = Array.isArray(summary.items) ? summary.items.length : 0;
+    }
+    try { console.log('HIVE_BROWSER_DIAGNOSTIC ' + JSON.stringify(record)); } catch (e) {}
+  }
+
+  function responseRequestId(body) {
+    return body && typeof body === 'object' ? body.request_id : undefined;
+  }
+
+
   var ENDPOINT =
     'https://hive-collector.onrender.com/collect/order';
 
@@ -304,26 +324,19 @@
 
   function validateEvent(event) {
     if (!clean(event.event_id)) {
-      console.error(
-        'Hive Placed Order API: event_id is missing.'
-      );
+      diagnostic('EVENT_ID_MISSING');
 
       return false;
     }
 
     if (!clean(event.name)) {
-      console.error(
-        'Hive Placed Order API: event name is missing.'
-      );
+      diagnostic('EVENT_NAME_MISSING');
 
       return false;
     }
 
     if (!isIsoDateTime(event.start_at)) {
-      console.error(
-        'Hive Placed Order API: exact event start_at is missing or invalid.',
-        event.start_at
-      );
+      diagnostic('EVENT_START_INVALID');
 
       return false;
     }
@@ -332,10 +345,7 @@
       !isHttpUrl(event.event_url) ||
       /\/experiences\/?$/i.test(event.event_url)
     ) {
-      console.error(
-        'Hive Placed Order API: full individual event URL is missing or invalid.',
-        event.event_url
-      );
+      diagnostic('EVENT_URL_INVALID');
 
       return false;
     }
@@ -344,10 +354,7 @@
       event.thumbnail_url &&
       !isHttpUrl(event.thumbnail_url)
     ) {
-      console.error(
-        'Hive Placed Order API: thumbnail_url is invalid.',
-        event.thumbnail_url
-      );
+      diagnostic('THUMBNAIL_INVALID');
 
       return false;
     }
@@ -415,13 +422,12 @@
   var purchaseEntry = findPurchaseEntry();
 
   if (!purchaseEntry) {
-    console.error(
-      'Hive Placed Order API: purchase ecommerce data was not found.'
-    );
+    diagnostic('PURCHASE_ENTRY_MISSING');
 
     return;
   }
 
+  diagnostic('PURCHASE_DETECTED');
   var ecommerce = purchaseEntry.ecommerce || {};
 
   var items =
@@ -443,6 +449,7 @@
   ]);
 
   var checkoutRecord = readCheckout(saleRef);
+  diagnostic(checkoutRecord ? 'SNAPSHOT_AVAILABLE' : 'SNAPSHOT_UNAVAILABLE');
   var checkout = checkoutRecord ? checkoutRecord.data : {};
   var storedOrderId = clean(checkout.hive_order_id);
 
@@ -450,9 +457,7 @@
   var orderId = saleRef;
 
   if (!orderId) {
-    console.error(
-      'Hive Placed Order API: source sale_ref is missing; checkout order cannot be verified.'
-    );
+    diagnostic('SALE_REF_MISSING');
 
     return;
   }
@@ -462,9 +467,7 @@
     storedOrderId &&
     saleRef !== storedOrderId
   ) {
-    console.warn(
-      'Hive Placed Order API: checkout order mismatch; ignoring stored checkout data.'
-    );
+    diagnostic('BOOKING_CONFLICT');
   }
 
   /*
@@ -479,6 +482,7 @@
       existingStatus === 'sending' ||
       existingStatus === 'sent'
     ) {
+      diagnostic('DUPLICATE_SKIPPED');
       return;
     }
 
@@ -492,7 +496,7 @@
   var storedEvent = sameBooking ? parseJson(checkout.hive_event) : null;
   var conflictingEvent = eventConflicts(storedEvent, firstItem);
   if (conflictingEvent) {
-    console.warn('Hive Placed Order API: stored event conflicts with purchase; ignoring stored event.');
+    diagnostic('EVENT_CONFLICT');
     storedEvent = null;
   }
 
@@ -529,6 +533,7 @@
   var cachedEmail = clean(checkout.hive_email);
   var conflictingCustomer = !!currentEmail && !!cachedEmail &&
     currentEmail.toLowerCase() !== cachedEmail.toLowerCase();
+  if (conflictingCustomer) diagnostic('CUSTOMER_CONFLICT');
   // Never inherit the previous customer's attributes or consent.
   var useCheckout = sameBooking && !conflictingCustomer && !conflictingEvent;
   function cached(key) { return useCheckout ? checkout[key] : ''; }
@@ -543,9 +548,7 @@
   }
 
   if (!email) {
-    console.error(
-      'Hive Placed Order API: customer email is missing.'
-    );
+    diagnostic('EMAIL_MISSING');
 
     try {
       sessionStorage.removeItem(sentKey);
@@ -665,9 +668,7 @@
   if (currency) {
     payload.currency = currency;
   } else {
-    console.warn(
-      'Hive Placed Order API: currency could not be resolved; payload sent without it.'
-    );
+    diagnostic('CURRENCY_MISSING');
   }
 
   var createdAt = clean(cached('hive_created_at'));
@@ -676,10 +677,7 @@
     payload.created_at = createdAt;
   }
 
-  console.log(
-    'Hive Placed Order API payload:',
-    payload
-  );
+  diagnostic('SUBMITTING', undefined, undefined, payload);
 
   /*
    * STEP 7: Send status completed.
@@ -710,16 +708,13 @@
               'Collector returned HTTP ' + response.status
             );
 
-          error.responseBody = responseBody;
+          error.requestId = responseRequestId(responseBody);
+          error.status = response.status;
 
           throw error;
         }
 
-        console.log(
-          'Hive Placed Order API succeeded:',
-          response.status,
-          responseBody
-        );
+        diagnostic('COLLECTOR_ACCEPTED', response.status, responseRequestId(responseBody));
 
         try {
           sessionStorage.setItem(sentKey, 'sent');
@@ -732,11 +727,7 @@
       });
     })
     .catch(function (error) {
-      console.error(
-        'Hive Placed Order API failed:',
-        error.message,
-        error.responseBody || ''
-      );
+      diagnostic('COLLECTOR_FAILED', error.status, error.requestId);
 
       try {
         sessionStorage.removeItem(sentKey);
