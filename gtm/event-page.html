@@ -2,6 +2,14 @@
 (function () {
   'use strict';
 
+  // Local diagnostic codes only; never log raw metadata or response bodies.
+  function diagnostic(code, status, requestId) {
+    var record = { tag: 'event_page', code: code };
+    if (typeof status === 'number' && status % 1 === 0 && status >= 100 && status <= 599) record.http_status = status;
+    if (typeof requestId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)) record.request_id = requestId;
+    try { console.log('HIVE_BROWSER_DIAGNOSTIC ' + JSON.stringify(record)); } catch (e) {}
+  }
+
   if (window.__hiveEventPageApiInstalled) {
     return;
   }
@@ -108,6 +116,7 @@
         return '';
       }
 
+      if (!parsed.hostname || parsed.username || parsed.password) return '';
       parsed.hash = '';
 
       /*
@@ -188,41 +197,18 @@
       };
     }
 
-    var variants =
-      props.variants || [];
-
-    var i;
-
-    for (
-      i = 0;
-      i < variants.length;
-      i++
-    ) {
-      if (
-        slotId &&
-        clean(
-          variants[i]
-            .experienceSlotId
-        ) === slotId
-      ) {
-        variant =
-          variants[i];
-
-        break;
-      }
+    var variants = props && Array.isArray(props.variants) ? props.variants : [];
+    var matches = variants.filter(function (candidate) {
+      return candidate && typeof candidate === 'object' && slotId &&
+        clean(candidate.experienceSlotId) === slotId;
+    });
+    // A sole variant is not proof that it belongs to the requested slot.
+    if (matches.length !== 1) {
+      diagnostic(matches.length > 1 ? 'EVENT_SLOT_AMBIGUOUS' : 'EVENT_SLOT_UNMATCHED');
+      return { variant: {}, analytics: {} };
     }
-
-    if (
-      !variant.id &&
-      variants.length === 1
-    ) {
-      variant =
-        variants[0];
-    }
-
-    analytics =
-      variant.analyticsProps ||
-      {};
+    variant = matches[0];
+    analytics = variant.analyticsProps || {};
 
     return {
       variant: variant,
@@ -352,6 +338,11 @@
   ) {
     return '';
   }
+
+  var y = Number(year), mo = Number(month), d = Number(day);
+  var leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  var days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (y < 1 || d < 1 || d > days[mo - 1] || (ampm && (hour < 1 || hour > 12))) return '';
 
   if (ampm === 'PM' && hour < 12) {
     hour += 12;
@@ -701,8 +692,8 @@
     meta
   ) {
     /*
-     * Checkout Started and Placed Order
-     * will reuse this exact event object.
+     * Checkout may reuse the URL only after occurrence matching.
+     * Purchase uses its own booking-bound snapshot.
      */
     store(
       STORAGE_EVENT,
@@ -755,22 +746,14 @@
       signature ===
       successfulSignature
     ) {
-      console.log(
-        'Hive Event Page API: metadata already sent for this event/slot.',
-        meta
-      );
+      diagnostic('DUPLICATE_SKIPPED');
 
       return;
     }
 
     sending = true;
 
-    console.log(
-      'Hive Event Page API payload:',
-      {
-        event: meta.event
-      }
-    );
+    diagnostic('SUBMITTING');
 
     fetch(
       ENDPOINT,
@@ -833,8 +816,7 @@
                   error.status =
                     response.status;
 
-                  error.responseBody =
-                    responseBody;
+                  error.requestId = responseBody && typeof responseBody === 'object' ? responseBody.request_id : undefined;
 
                   throw error;
                 }
@@ -844,11 +826,8 @@
                   signature
                 );
 
-                console.log(
-                  'Hive Event Page API succeeded:',
-                  response.status,
-                  responseBody
-                );
+                diagnostic('COLLECTOR_ACCEPTED', response.status,
+                  responseBody && typeof responseBody === 'object' ? responseBody.request_id : undefined);
               }
             );
         }
@@ -857,12 +836,7 @@
         function (
           error
         ) {
-          console.error(
-            'Hive Event Page API failed:',
-            error.message,
-            error.responseBody ||
-            ''
-          );
+          diagnostic('COLLECTOR_FAILED', error && error.status, error && error.requestId);
         }
       )
       .then(
@@ -928,16 +902,7 @@
         sendMeta(meta);
 
       } else {
-        console.error(
-          'Hive Event Page API: required event metadata could not be extracted.',
-          {
-            url:
-              window.location.href,
-
-            slot_id:
-              getSlotId()
-          }
-        );
+        diagnostic('EVENT_METADATA_UNAVAILABLE');
       }
 
       return;
