@@ -82,6 +82,56 @@
     }
   }
 
+  // Per-booking snapshot, scoped to this tab and origin. Never trust legacy
+  // shared checkout keys as proof of a purchase's customer or event.
+  var CHECKOUT_TTL_MS = 6 * 60 * 60 * 1000;
+
+  function checkoutKey(orderId) {
+    return 'hive_checkout_v2:' + encodeURIComponent(orderId);
+  }
+
+  function sessionGet(key) {
+    try { return sessionStorage.getItem(key) || ''; }
+    catch (e) { return ''; }
+  }
+
+  function readCheckout(orderId) {
+    if (!orderId) return null;
+    var key = checkoutKey(orderId);
+    var raw = sessionGet(key);
+    try {
+      var data = JSON.parse(raw);
+      var age = Date.now() - data.saved_at;
+      if (data.version !== 2 || data.hive_order_id !== orderId ||
+          typeof data.saved_at !== 'number' || !isFinite(age) ||
+          age < 0 || age > CHECKOUT_TTL_MS) {
+        try { sessionStorage.removeItem(key); } catch (e) {}
+        return null;
+      }
+      return { key: key, raw: raw, data: data };
+    } catch (e) { return null; }
+  }
+
+  function sessionPut(key, value) {
+    try { sessionStorage.setItem(key, value); } catch (e) {}
+  }
+
+  function saveCheckout(payload) {
+    var user = payload.user;
+    sessionPut(checkoutKey(payload.order_id), JSON.stringify({
+      version: 2,
+      saved_at: Date.now(),
+      hive_order_id: payload.order_id,
+      hive_event: JSON.stringify(payload.event),
+      hive_email: user.email,
+      hive_first: user.first_name || '',
+      hive_last: user.last_name || '',
+      hive_opt_in: user.is_email_opt_in === true ? 'true' : '',
+      hive_created_at: payload.created_at,
+      hive_currency: payload.currency || ''
+    }));
+  }
+
   function field(selector) {
     try {
       var element = document.querySelector(selector);
@@ -483,7 +533,7 @@
    * Only reuse a stored event URL when it belongs to the event
    * actually being purchased.
    */
-  function storedEventUrl(eventId) {
+  function storedEventUrl(eventId, item, startAt) {
     var id = clean(eventId);
 
     if (!id) {
@@ -493,8 +543,13 @@
     try {
       var stored = JSON.parse(load('hive_event'));
 
-      if (stored && clean(stored.event_id) === id) {
-        return clean(stored.event_url || stored.url);
+      // A product can have multiple occurrences; ID alone is not sufficient.
+      if (stored && clean(stored.event_id) === id &&
+          startAt && clean(stored.start_at) === startAt) {
+        var url = clean(stored.event_url || stored.url);
+        var slot = clean(item.slot_id);
+        if (slot && new URL(url).searchParams.get('slot_id') !== slot) return '';
+        return url;
       }
     } catch (e) {}
 
@@ -508,7 +563,7 @@
       item.url,
       item.item_link,
       item.event_link,
-      storedEventUrl(eventId)
+      storedEventUrl(eventId, item, resolveStartAt(item))
     ];
 
     for (var i = 0; i < candidates.length; i++) {
@@ -1290,23 +1345,15 @@
       ];
     }
 
-    var existingOrderId = clean(load('hive_order_id'));
-    var existingCreatedAt = clean(load('hive_created_at'));
+    var previous = readCheckout(saleRef);
+    var existingCreatedAt = previous ? clean(previous.data.hive_created_at) : '';
 
     var createdAt =
-      existingOrderId === saleRef && existingCreatedAt
+      existingCreatedAt
         ? existingCreatedAt
         : new Date().toISOString();
 
     var optIn = resolveOptIn();
-
-    store('hive_order_id', saleRef);
-    store('hive_event', JSON.stringify(event));
-    store('hive_email', email);
-    store('hive_first', firstName);
-    store('hive_last', lastName);
-    store('hive_opt_in', optIn ? 'true' : 'false');
-    store('hive_created_at', createdAt);
 
     var payload = {
       status: 'started',
@@ -1346,13 +1393,13 @@
 
     if (currency) {
       payload.currency = currency;
-      store('hive_currency', currency);
     } else {
       console.warn(
         'Hive Checkout Started API: currency could not be resolved; payload sent without it.'
       );
     }
 
+    saveCheckout(payload);
     return payload;
   }
 
@@ -1448,7 +1495,7 @@
     var signature = signatureFor(payload);
 
     var successfulSignature =
-      clean(load('hive_last_started_signature'));
+      clean(sessionGet('hive_last_started_signature'));
 
     if (
       signature === sendingSignature ||
@@ -1499,9 +1546,9 @@
 
           retryCount = 0;
 
-          store('hive_last_started_signature', signature);
+          sessionPut('hive_last_started_signature', signature);
 
-          store(
+          sessionPut(
             'hive_last_started_at',
             new Date().toISOString()
           );

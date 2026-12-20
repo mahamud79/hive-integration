@@ -26,18 +26,34 @@
       : String(value).trim();
   }
 
-  function load(key) {
-    try {
-      return localStorage.getItem(key) || '';
-    } catch (e) {
-      return '';
-    }
+  // Per-booking snapshot, scoped to this tab and origin. Never trust legacy
+  // shared checkout keys as proof of a purchase's customer or event.
+  var CHECKOUT_TTL_MS = 6 * 60 * 60 * 1000;
+
+  function checkoutKey(orderId) {
+    return 'hive_checkout_v2:' + encodeURIComponent(orderId);
   }
 
-  function remove(key) {
+  function sessionGet(key) {
+    try { return sessionStorage.getItem(key) || ''; }
+    catch (e) { return ''; }
+  }
+
+  function readCheckout(orderId) {
+    if (!orderId) return null;
+    var key = checkoutKey(orderId);
+    var raw = sessionGet(key);
     try {
-      localStorage.removeItem(key);
-    } catch (e) {}
+      var data = JSON.parse(raw);
+      var age = Date.now() - data.saved_at;
+      if (data.version !== 2 || data.hive_order_id !== orderId ||
+          typeof data.saved_at !== 'number' || !isFinite(age) ||
+          age < 0 || age > CHECKOUT_TTL_MS) {
+        try { sessionStorage.removeItem(key); } catch (e) {}
+        return null;
+      }
+      return { key: key, raw: raw, data: data };
+    } catch (e) { return null; }
   }
 
   function parseJson(value) {
@@ -289,19 +305,6 @@
     return true;
   }
 
-  var checkoutKeys = [
-    'hive_order_id', 'hive_event', 'hive_email', 'hive_first',
-    'hive_last', 'hive_opt_in', 'hive_created_at', 'hive_currency'
-  ];
-
-  function captureCheckout() {
-    var snapshot = {};
-    checkoutKeys.forEach(function (key) {
-      snapshot[key] = load(key);
-    });
-    return snapshot;
-  }
-
   function slotFromUrl(value) {
     try { return clean(new URL(value).searchParams.get('slot_id')); }
     catch (e) { return ''; }
@@ -341,14 +344,12 @@
     return false;
   }
 
-  function cleanup(snapshot, eligible) {
-    // Do not erase a checkout which another tab has replaced while the
-    // request was in flight. Keep mismatched or unproven storage intact.
-    if (!eligible || !snapshot.hive_order_id) return;
-    if (!checkoutKeys.every(function (key) {
-      return load(key) === snapshot[key];
-    })) return;
-    checkoutKeys.forEach(remove);
+  function cleanup(record, eligible) {
+    // Delete only the exact snapshot accepted for this booking.
+    if (!eligible || !record) return;
+    try {
+      if (sessionGet(record.key) === record.raw) sessionStorage.removeItem(record.key);
+    } catch (e) {}
   }
 
   /*
@@ -384,7 +385,8 @@
     purchaseEntry.sale_ref
   ]);
 
-  var checkout = captureCheckout();
+  var checkoutRecord = readCheckout(saleRef);
+  var checkout = checkoutRecord ? checkoutRecord.data : {};
   var storedOrderId = clean(checkout.hive_order_id);
 
   // Never complete an unverified stored booking. Transaction identity is pending source validation.
@@ -669,7 +671,7 @@
         /*
          * Remove stored checkout data only after success.
          */
-        cleanup(checkout, useCheckout);
+        cleanup(checkoutRecord, useCheckout);
       });
     })
     .catch(function (error) {
