@@ -18,28 +18,55 @@ const REDIS_KEY = process.env.TOKENS_REDIS_KEY || 'hive_tokens';
 const useRedis = Boolean(REDIS_URL && REDIS_TOKEN);
 
 async function redisCommand(command) {
-  const res = await fetch(REDIS_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: 'Bearer ' + REDIS_TOKEN,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(command),
-    signal: AbortSignal.timeout(15000),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error('Token store (Redis) error ' + res.status + ': ' + text);
-  return text ? JSON.parse(text) : {};
+  let res, text;
+  try {
+    res = await fetch(REDIS_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + REDIS_TOKEN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(command),
+      signal: AbortSignal.timeout(15000),
+    });
+    text = await res.text();
+  } catch {
+    throw new Error('Token store request failed');
+  }
+  if (!res.ok) throw new Error('Token store (Redis) error ' + res.status);
+  let out;
+  try { out = JSON.parse(text); }
+  catch { throw new Error('Token store returned invalid JSON'); }
+  if (!out || typeof out !== 'object' || Array.isArray(out) ||
+      Object.hasOwn(out, 'error') || !Object.hasOwn(out, 'result')) {
+    throw new Error('Token store returned an unsuccessful response');
+  }
+  return out;
+}
+
+function nonemptyToken(value) {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function buildRecord(tokenResponse) {
-  const expiresInSec = Number(tokenResponse.expires_in || 3600);
+  if (!tokenResponse || !nonemptyToken(tokenResponse.access_token) ||
+      !nonemptyToken(tokenResponse.refresh_token)) {
+    throw new Error('Token response is missing required credentials');
+  }
+  const rawExpiry = tokenResponse.expires_in;
+  const expiresInSec = rawExpiry == null ? 3600 :
+    (typeof rawExpiry === 'number' || (typeof rawExpiry === 'string' && rawExpiry.trim()) ? Number(rawExpiry) : NaN);
+  const expiry = Date.now() + (expiresInSec - Math.min(60, expiresInSec / 2)) * 1000;
+  if (!Number.isFinite(expiresInSec) || expiresInSec <= 0 ||
+      !Number.isFinite(expiry) || expiry > 8640000000000000) {
+    throw new Error('Token response has invalid expiry');
+  }
   return {
     access_token: tokenResponse.access_token,
     refresh_token: tokenResponse.refresh_token,
     token_type: tokenResponse.token_type || 'Bearer',
     // refresh ~60s before actual expiry to be safe
-    expires_at: Date.now() + (expiresInSec - 60) * 1000,
+    expires_at: expiry,
     obtained_at: new Date().toISOString(),
   };
 }
@@ -48,9 +75,21 @@ function buildRecord(tokenResponse) {
 export async function saveTokens(tokenResponse) {
   const record = buildRecord(tokenResponse);
   if (useRedis) {
-    await redisCommand(['SET', REDIS_KEY, JSON.stringify(record)]);
+    const out = await redisCommand(['SET', REDIS_KEY, JSON.stringify(record)]);
+    if (out.result !== 'OK') throw new Error('Token store did not confirm persistence');
   } else {
-    fs.writeFileSync(TOKENS_PATH, JSON.stringify(record, null, 2));
+    try { fs.writeFileSync(TOKENS_PATH, JSON.stringify(record, null, 2), { mode: 0o600 }); }
+    catch { throw new Error('Local token persistence failed'); }
+  }
+  return record;
+}
+
+function parseStoredRecord(raw) {
+  let record;
+  try { record = typeof raw === 'string' ? JSON.parse(raw) : raw; }
+  catch { throw new Error('Stored token record has invalid JSON'); }
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new Error('Stored token record is invalid');
   }
   return record;
 }
@@ -61,12 +100,15 @@ export async function loadTokens() {
     if (!out || out.result == null) {
       throw new Error('No tokens in store. Visit /oauth/start to authorize.');
     }
-    return typeof out.result === 'string' ? JSON.parse(out.result) : out.result;
+    return parseStoredRecord(out.result);
   }
   if (!fs.existsSync(TOKENS_PATH)) {
     throw new Error('No tokens found. Run "npm run authorize" (local) or visit /oauth/start (server).');
   }
-  return JSON.parse(fs.readFileSync(TOKENS_PATH, 'utf8'));
+  let raw;
+  try { raw = fs.readFileSync(TOKENS_PATH, 'utf8'); }
+  catch { throw new Error('Local token read failed'); }
+  return parseStoredRecord(raw);
 }
 
 export async function tokensExist() {
@@ -82,5 +124,6 @@ export async function tokensExist() {
 }
 
 export function isExpired(tokens) {
-  return !tokens || !tokens.expires_at || Date.now() >= tokens.expires_at;
+  return !tokens || !nonemptyToken(tokens.access_token) ||
+    !Number.isFinite(tokens.expires_at) || Date.now() >= tokens.expires_at;
 }

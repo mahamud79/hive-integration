@@ -27,7 +27,7 @@ async function getAccessToken() {
 
   if (isExpired(tokens)) {
     console.log('Access token expired - refreshing...');
-    tokens = await refreshTokens();
+    tokens = await refreshTokens(tokens?.access_token);
   }
 
   return tokens.access_token;
@@ -273,7 +273,7 @@ export async function hiveRequest(
     res.status === 401 &&
     !_retried
   ) {
-    await refreshTokens();
+    await refreshTokens(accessToken);
 
     return hiveRequest(
       method,
