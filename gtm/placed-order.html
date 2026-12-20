@@ -157,6 +157,18 @@
     }
   }
 
+  // Artwork is optional. Validate URL syntax, not remote availability.
+  function validThumbnail(value) {
+    if (typeof value !== 'string') return '';
+    var text = value.trim();
+    if (!/^https?:\/\//i.test(text)) return '';
+    try {
+      var parsed = new URL(text);
+      if (!parsed.hostname || parsed.username || parsed.password) return '';
+      return isHttpUrl(text) ? text : '';
+    } catch (e) { return ''; }
+  }
+
   // Validate source wall-clock components without using the browser's timezone.
   function isCalendarDate(value) {
     var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -289,7 +301,7 @@
       purchaseEntry.timezone
     ]);
 
-    var thumbnailUrl = first([
+    var imageCandidates = [
       storedEvent.thumbnail_url,
       storedEvent.image_url,
       item.image_url,
@@ -297,7 +309,15 @@
       item.thumbnail_url,
       item.thumbnail,
       item.image
-    ]);
+    ];
+    var thumbnailUrl = '';
+    for (var i = 0; i < imageCandidates.length; i++) {
+      var candidate = imageCandidates[i];
+      if (candidate === undefined || candidate === null || candidate === '') continue;
+      thumbnailUrl = validThumbnail(candidate);
+      if (thumbnailUrl) break;
+      diagnostic('THUMBNAIL_INVALID_OMITTED');
+    }
 
     if (endAt) {
       event.end_at = endAt;
@@ -346,15 +366,6 @@
       /\/experiences\/?$/i.test(event.event_url)
     ) {
       diagnostic('EVENT_URL_INVALID');
-
-      return false;
-    }
-
-    if (
-      event.thumbnail_url &&
-      !isHttpUrl(event.thumbnail_url)
-    ) {
-      diagnostic('THUMBNAIL_INVALID');
 
       return false;
     }

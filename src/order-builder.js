@@ -81,34 +81,18 @@ function cleanEventUrl(rawUrl) {
 }
 
 function cleanThumbnailUrl(rawUrl) {
-  const thumbnailUrl =
-    firstNonEmptyString(rawUrl);
-
-  if (!thumbnailUrl) {
+  // Optional artwork must not invalidate otherwise valid event/order data.
+  // This is URL syntax validation, not an image availability check.
+  const thumbnailUrl = firstNonEmptyString(rawUrl);
+  if (!/^https?:\/\//i.test(thumbnailUrl)) return '';
+  try {
+    const parsed = new URL(thumbnailUrl);
+    if (!parsed.hostname || parsed.username || parsed.password) return '';
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+      ? parsed.toString() : '';
+  } catch {
     return '';
   }
-
-  let parsedThumbnailUrl;
-
-  try {
-    parsedThumbnailUrl =
-      new URL(thumbnailUrl);
-  } catch {
-    throw new ValidationError(
-      'event.thumbnail_url must be a valid absolute URL'
-    );
-  }
-
-  if (
-    parsedThumbnailUrl.protocol !== 'http:' &&
-    parsedThumbnailUrl.protocol !== 'https:'
-  ) {
-    throw new ValidationError(
-      'event.thumbnail_url must use HTTP or HTTPS'
-    );
-  }
-
-  return parsedThumbnailUrl.toString();
 }
 
 /**
@@ -233,12 +217,8 @@ export function buildEventPayload(ev) {
    * Prefer the corrected GTM property and keep `image_url`
    * only as a backward-compatible input fallback.
    */
-  const thumbnailUrl = cleanThumbnailUrl(
-    firstNonEmptyString(
-      ev.thumbnail_url,
-      ev.image_url
-    )
-  );
+  const thumbnailUrl = cleanThumbnailUrl(ev.thumbnail_url) ||
+    cleanThumbnailUrl(ev.image_url);
 
   if (thumbnailUrl) {
     event.thumbnail_url = thumbnailUrl;

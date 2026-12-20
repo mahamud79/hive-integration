@@ -185,6 +185,18 @@
     }
   }
 
+  // Artwork is optional. Validate URL syntax, not remote availability.
+  function validThumbnail(value) {
+    if (typeof value !== 'string') return '';
+    var text = value.trim();
+    if (!/^https?:\/\//i.test(text)) return '';
+    try {
+      var parsed = new URL(text);
+      if (!parsed.hostname || parsed.username || parsed.password) return '';
+      return isHttpUrl(text) ? text : '';
+    } catch (e) { return ''; }
+  }
+
   // Validate source wall-clock components without using the browser's timezone.
   function isCalendarDate(value) {
     var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -687,9 +699,11 @@
     }
 
     var stored = clean(load(thumbnailStorageKey(id)));
+    var validStored = validThumbnail(stored);
+    if (stored && !validStored) diagnostic('THUMBNAIL_INVALID_OMITTED');
 
-    if (stored) {
-      thumbnailCache[id] = stored;
+    if (validStored) {
+      thumbnailCache[id] = validStored;
 
       done();
 
@@ -754,9 +768,10 @@
           }
 
           resolveRedirectedImage(image, function (finalUrl) {
-            thumbnailCache[id] = finalUrl;
-
-            store(thumbnailStorageKey(id), finalUrl);
+            var validFinal = validThumbnail(finalUrl);
+            thumbnailCache[id] = validFinal;
+            if (validFinal) store(thumbnailStorageKey(id), validFinal);
+            else if (finalUrl) diagnostic('THUMBNAIL_INVALID_OMITTED');
 
             clearTimeout(timer);
 
@@ -992,20 +1007,21 @@
     ];
 
     for (var i = 0; i < directCandidates.length; i++) {
-      var directCandidate = normalizeUrl(directCandidates[i]);
-
-      if (isHttpUrl(directCandidate)) {
-        return directCandidate;
+      var raw = directCandidates[i];
+      if (raw === undefined || raw === null || raw === '') continue;
+      // Preserve supported relative image paths; reject non-string and placeholder values.
+      if (typeof raw !== 'string' || /^(?:null|undefined)$/i.test(raw.trim())) {
+        diagnostic('THUMBNAIL_INVALID_OMITTED');
+        continue;
       }
+      var directCandidate = validThumbnail(normalizeUrl(raw));
+      if (directCandidate) return directCandidate;
+      diagnostic('THUMBNAIL_INVALID_OMITTED');
     }
 
-    var fetched = clean(thumbnailCache[clean(eventId)]);
-
-    if (fetched) {
-      return fetched;
-    }
-
-    return scanDomForImage();
+    var fetched = validThumbnail(thumbnailCache[clean(eventId)]);
+    if (fetched) return fetched;
+    return validThumbnail(scanDomForImage());
   }
 
   function resolveOptIn() {
