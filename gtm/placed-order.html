@@ -289,15 +289,66 @@
     return true;
   }
 
-  function cleanup() {
-    remove('hive_order_id');
-    remove('hive_event');
-    remove('hive_email');
-    remove('hive_first');
-    remove('hive_last');
-    remove('hive_opt_in');
-    remove('hive_created_at');
-    remove('hive_currency');
+  var checkoutKeys = [
+    'hive_order_id', 'hive_event', 'hive_email', 'hive_first',
+    'hive_last', 'hive_opt_in', 'hive_created_at', 'hive_currency'
+  ];
+
+  function captureCheckout() {
+    var snapshot = {};
+    checkoutKeys.forEach(function (key) {
+      snapshot[key] = load(key);
+    });
+    return snapshot;
+  }
+
+  function slotFromUrl(value) {
+    try { return clean(new URL(value).searchParams.get('slot_id')); }
+    catch (e) { return ''; }
+  }
+
+  // A shared product ID does not identify a particular show occurrence.
+  // Compare source-provided occurrence data when both sides have it.
+  function eventConflicts(stored, item) {
+    if (!stored || typeof stored !== 'object') return false;
+    var sourceId = first([item.ticketed_event_id, item.event_id]);
+    var cachedId = first([stored.event_id, stored.id]);
+    if (sourceId && cachedId && sourceId !== cachedId) return true;
+
+    var sourceUrl = first([item.event_url, item.item_url, item.url]);
+    var sourceSlot = first([item.slot_id, slotFromUrl(sourceUrl)]);
+    var cachedSlot = slotFromUrl(first([stored.event_url, stored.url]));
+    if (sourceSlot && cachedSlot && sourceSlot !== cachedSlot) return true;
+
+    var sourceStart = first([
+      item.start_at, item.event_start_at, item.item_start_at,
+      isIsoDateTime(item.item_date) ? item.item_date : ''
+    ]);
+    var cachedStart = first([stored.start_at, stored.start_time]);
+    if (isIsoDateTime(sourceStart) && isIsoDateTime(cachedStart)) {
+      var offset = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+      if (offset.test(sourceStart) && offset.test(cachedStart)) {
+        if (Date.parse(sourceStart) !== Date.parse(cachedStart)) return true;
+      } else if (sourceStart.slice(0, 16) !== cachedStart.slice(0, 16)) {
+        return true;
+      }
+    }
+    var sourceDate = clean(item.item_date);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(sourceDate) &&
+        isIsoDateTime(cachedStart) && sourceDate !== cachedStart.slice(0, 10)) {
+      return true;
+    }
+    return false;
+  }
+
+  function cleanup(snapshot, eligible) {
+    // Do not erase a checkout which another tab has replaced while the
+    // request was in flight. Keep mismatched or unproven storage intact.
+    if (!eligible || !snapshot.hive_order_id) return;
+    if (!checkoutKeys.every(function (key) {
+      return load(key) === snapshot[key];
+    })) return;
+    checkoutKeys.forEach(remove);
   }
 
   /*
@@ -325,21 +376,23 @@
   var firstItem = items[0] || {};
 
   /*
-   * STEP 2: Use ecommerce.sale_ref. The saved hive_order_id is
-   * only a fallback. Never generate a new random purchase ID.
+   * STEP 2: Use the source sale_ref. A cached order ID alone is
+   * not evidence that the current purchase belongs to that booking.
    */
   var saleRef = first([
     ecommerce.sale_ref,
     purchaseEntry.sale_ref
   ]);
 
-  var storedOrderId = clean(load('hive_order_id'));
+  var checkout = captureCheckout();
+  var storedOrderId = clean(checkout.hive_order_id);
 
-  var orderId = saleRef || storedOrderId;
+  // Never complete an unverified stored booking. Transaction identity is pending source validation.
+  var orderId = saleRef;
 
   if (!orderId) {
     console.error(
-      'Hive Placed Order API: ecommerce.sale_ref and hive_order_id are both missing.'
+      'Hive Placed Order API: source sale_ref is missing; checkout order cannot be verified.'
     );
 
     return;
@@ -351,11 +404,7 @@
     saleRef !== storedOrderId
   ) {
     console.warn(
-      'Hive Placed Order API: sale_ref differs from the stored checkout order ID. Using sale_ref.',
-      {
-        sale_ref: saleRef,
-        stored_order_id: storedOrderId
-      }
+      'Hive Placed Order API: checkout order mismatch; ignoring stored checkout data.'
     );
   }
 
@@ -380,7 +429,13 @@
   /*
    * STEP 3: Load the checkout event.
    */
-  var storedEvent = parseJson(load('hive_event'));
+  var sameBooking = !!saleRef && saleRef === storedOrderId;
+  var storedEvent = sameBooking ? parseJson(checkout.hive_event) : null;
+  var conflictingEvent = eventConflicts(storedEvent, firstItem);
+  if (conflictingEvent) {
+    console.warn('Hive Placed Order API: stored event conflicts with purchase; ignoring stored event.');
+    storedEvent = null;
+  }
 
   var event = buildEvent(storedEvent, firstItem);
 
@@ -408,10 +463,25 @@
     userData.email,
     userData.email_address,
     typeof purchaseEntry.userEmail === 'string' ? purchaseEntry.userEmail : '',
-    typeof ecommerce.userEmail === 'string' ? ecommerce.userEmail : '',
-    load('hive_email'),
-    inputValue('input[type="email"]')
+    typeof ecommerce.userEmail === 'string' ? ecommerce.userEmail : ''
   ]);
+
+  var currentEmail = email;
+  var cachedEmail = clean(checkout.hive_email);
+  var conflictingCustomer = !!currentEmail && !!cachedEmail &&
+    currentEmail.toLowerCase() !== cachedEmail.toLowerCase();
+  // Never inherit the previous customer's attributes or consent.
+  var useCheckout = sameBooking && !conflictingCustomer && !conflictingEvent;
+  function cached(key) { return useCheckout ? checkout[key] : ''; }
+  email = first([currentEmail, cached('hive_email'), inputValue('input[type="email"]')]);
+
+  if (conflictingCustomer && storedEvent) {
+    event = buildEvent(null, firstItem);
+    if (!validateEvent(event)) {
+      try { sessionStorage.removeItem(sentKey); } catch (e) {}
+      return;
+    }
+  }
 
   if (!email) {
     console.error(
@@ -498,7 +568,7 @@
           ecommerce.customer_first_name,
           purchaseEntry.first_name,
           userData.first_name,
-          load('hive_first')
+          cached('hive_first')
         ]) || undefined,
 
       last_name:
@@ -507,10 +577,12 @@
           ecommerce.customer_last_name,
           purchaseEntry.last_name,
           userData.last_name,
-          load('hive_last')
+          cached('hive_last')
         ]) || undefined,
 
-      is_email_opt_in: load('hive_opt_in') === 'true'
+      is_email_opt_in: cached('hive_opt_in') === 'true' &&
+        !!cachedEmail && email.toLowerCase() === cachedEmail.toLowerCase()
+          ? true : undefined
     },
 
     items: normalizedItems,
@@ -528,7 +600,7 @@
     purchaseEntry.currency_code,
     firstItem.currency,
     firstItem.currency_code,
-    load('hive_currency')
+    cached('hive_currency')
   ]);
 
   if (currency) {
@@ -539,7 +611,7 @@
     );
   }
 
-  var createdAt = clean(load('hive_created_at'));
+  var createdAt = clean(cached('hive_created_at'));
 
   if (createdAt && !isNaN(Date.parse(createdAt))) {
     payload.created_at = createdAt;
@@ -597,7 +669,7 @@
         /*
          * Remove stored checkout data only after success.
          */
-        cleanup();
+        cleanup(checkout, useCheckout);
       });
     })
     .catch(function (error) {
