@@ -266,6 +266,9 @@ function sendHtml(
     {
       'Content-Type':
         'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
     }
   );
 
@@ -381,10 +384,7 @@ async function exchangeCodeForTokens(
 
   if (!response.ok) {
     throw new Error(
-      'Token exchange failed (' +
-      response.status +
-      '): ' +
-      text
+      'Token exchange failed (' + response.status + ')'
     );
   }
 
@@ -752,9 +752,7 @@ const server =
             res,
             400,
             '<h1>Authorization failed</h1>' +
-            '<pre>' +
-            error +
-            '</pre>'
+            '<p>The authorization provider returned an error. Start again at /oauth/start.</p>'
           );
         }
 
@@ -801,19 +799,14 @@ const server =
             res,
             200,
             '<h1>Authorized!</h1>' +
-            '<p>Tokens saved. The collector is ready.</p>' +
-            '<p>Target Hive brand/tour: ' +
-            HIVE_TOUR_ID +
-            '</p>'
+            '<p>Tokens saved. The collector is ready.</p>'
           );
         } catch (error) {
           return sendHtml(
             res,
             500,
             '<h1>Token exchange failed</h1>' +
-            '<pre>' +
-            error.message +
-            '</pre>'
+            '<p>Authorization could not be completed. Contact the integration administrator.</p>'
           );
         }
       }
@@ -837,7 +830,7 @@ const server =
         try {
           queue = await queueDepth();
         } catch (err) {
-          queue = { error: err.message };
+          queue = { error: 'Queue status unavailable' };
         }
 
         return sendJson(
