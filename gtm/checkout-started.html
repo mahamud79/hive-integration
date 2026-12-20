@@ -165,14 +165,26 @@
     }
   }
 
+  // Validate source wall-clock components without using the browser's timezone.
+  function isCalendarDate(value) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!m) return false;
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    var leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    var days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return y >= 1 && mo >= 1 && mo <= 12 && d >= 1 && d <= days[mo - 1];
+  }
+
   function isIsoDateTime(value) {
     var text = clean(value);
-
-    return (
-      !!text &&
-      text.indexOf('T') !== -1 &&
-      !isNaN(Date.parse(text))
-    );
+    var m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
+    if (!m || !isCalendarDate(m[1]) || Number(m[2]) > 23 ||
+        Number(m[3]) > 59 || Number(m[4] || 0) > 59) return false;
+    if (m[6] && m[6] !== 'Z') {
+      var offset = m[6].replace(':', '');
+      if (Number(offset.slice(1, 3)) > 23 || Number(offset.slice(3)) > 59) return false;
+    }
+    return true;
   }
 
   function numberOrZero(value) {
@@ -280,125 +292,44 @@
     return '';
   }
 
-  /*
-   * EDIT 4
-   *
-   * Tolerant START-time parser. Accepts:
-   *   Start 7:30PM        Starts: 7:30 PM
-   *   Starts - 7:00 pm    Starts - 7.00pm
-   *   Start times: 7:30 pm
-   *   Starts at 7 pm      Start - 7:30 p.m.
-   *
-   * Reads ONLY the time that follows "Start"/"Starts", so a
-   * door time can never be mistaken for the show start.
-   */
+  // Same source-only start-time resolver in checkout and purchase tags.
+  // Preserve explicit offsets and local wall time; do not assume UTC or
+  // convert using the visitor's timezone. Venue timezone semantics need QA.
   function extractStartTimeFromName(name) {
-    var text = String(name || '').trim();
-
-    if (!text) {
-      return '';
+    var pattern = /\bstarts?(?:\s+times?)?\s*[-–—:]*\s*(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*([ap])\.?\s*m\.?/ig;
+    var text = clean(name), match, found = '';
+    while ((match = pattern.exec(text))) {
+      var hour = Number(match[1]), minute = Number(match[2] || 0);
+      if (hour < 1 || hour > 12 || minute > 59) return '';
+      hour = hour % 12 + (match[3].toLowerCase() === 'p' ? 12 : 0);
+      var value = ('0' + hour).slice(-2) + ':' + ('0' + minute).slice(-2) + ':00';
+      if (found && found !== value) return '';
+      found = value;
     }
-
-    var match =
-      text.match(
-        /\bstarts?(?:\s+times?)?\s*[-–—:]*\s*(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*([ap])\.?\s*m\.?/i
-      );
-
-    if (!match) {
-      return '';
-    }
-
-    var hour = Number(match[1]);
-    var minute = Number(match[2] || 0);
-
-    var period =
-      match[3].toUpperCase() === 'P' ? 'PM' : 'AM';
-
-    if (hour < 1 || hour > 12 || minute < 0 || minute > 59) {
-      return '';
-    }
-
-    if (period === 'AM') {
-      if (hour === 12) {
-        hour = 0;
-      }
-    } else if (hour !== 12) {
-      hour += 12;
-    }
-
-    return (
-      ('0' + hour).slice(-2) +
-      ':' +
-      ('0' + minute).slice(-2) +
-      ':00'
-    );
+    return found;
   }
 
   function resolveStartAt(item) {
-    var completeCandidates = [
-      item.start_at,
-      item.event_start_at,
-      item.item_start_at,
-      item.item_datetime,
-      item.event_datetime,
-      item.datetime
-    ];
-
+    item = item || {};
+    var completeCandidates = [item.start_at, item.event_start_at,
+      item.item_start_at, item.item_datetime, item.event_datetime,
+      item.datetime, item.item_date, item.event_date, item.date];
     for (var i = 0; i < completeCandidates.length; i++) {
       var complete = clean(completeCandidates[i]);
-
-      if (isIsoDateTime(complete)) {
-        return complete;
-      }
+      if (isIsoDateTime(complete)) return complete;
     }
-
-    var date = first([
-      item.item_date,
-      item.event_date,
-      item.date
-    ]);
-
-    var time = first([
-      item.item_time,
-      item.event_time,
-      item.start_time,
-      item.time
-    ]);
-
-    if (
-      /^\d{4}-\d{2}-\d{2}$/.test(date) &&
-      /^\d{2}:\d{2}(:\d{2})?$/.test(time)
-    ) {
-      if (/^\d{2}:\d{2}$/.test(time)) {
-        time += ':00';
-      }
-
-      return date + 'T' + time;
+    var date = first([item.item_date, item.event_date, item.date]);
+    if (!isCalendarDate(date)) return '';
+    var time = first([item.item_time, item.event_time, item.start_time, item.time]);
+    if (time) {
+      var m = /^(\d{2}:\d{2})(?::(\d{2})(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(time);
+      if (!m) return '';
+      var combined = date + 'T' + m[1] + ':' + (m[2] || '00') + (m[3] || '') + (m[4] || '');
+      return isIsoDateTime(combined) ? combined : '';
     }
-
-    /*
-     * Easol "series" products (UK/EU) and some CA dates supply
-     * item_date but leave item_time null, with the advertised
-     * start embedded in item_name, e.g.
-     * "(Doors - 5:30pm, Starts - 7:00 pm)".
-     */
-    var fallbackTime =
-      extractStartTimeFromName(
-        first([
-          item.item_name,
-          item.event_name,
-          item.name
-        ])
-      );
-
-    if (
-      /^\d{4}-\d{2}-\d{2}$/.test(date) &&
-      fallbackTime
-    ) {
-      return date + 'T' + fallbackTime;
-    }
-
-    return '';
+    var labelTime = extractStartTimeFromName(first([item.item_name, item.event_name, item.name]));
+    var result = labelTime ? date + 'T' + labelTime : '';
+    return isIsoDateTime(result) ? result : '';
   }
 
   function normalizeUrl(value) {

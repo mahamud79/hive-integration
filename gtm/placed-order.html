@@ -137,14 +137,66 @@
     }
   }
 
+  // Validate source wall-clock components without using the browser's timezone.
+  function isCalendarDate(value) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!m) return false;
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    var leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    var days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return y >= 1 && mo >= 1 && mo <= 12 && d >= 1 && d <= days[mo - 1];
+  }
+
   function isIsoDateTime(value) {
     var text = clean(value);
+    var m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
+    if (!m || !isCalendarDate(m[1]) || Number(m[2]) > 23 ||
+        Number(m[3]) > 59 || Number(m[4] || 0) > 59) return false;
+    if (m[6] && m[6] !== 'Z') {
+      var offset = m[6].replace(':', '');
+      if (Number(offset.slice(1, 3)) > 23 || Number(offset.slice(3)) > 59) return false;
+    }
+    return true;
+  }
 
-    return (
-      !!text &&
-      text.indexOf('T') !== -1 &&
-      !isNaN(Date.parse(text))
-    );
+  // Same source-only start-time resolver in checkout and purchase tags.
+  // Preserve explicit offsets and local wall time; do not assume UTC or
+  // convert using the visitor's timezone. Venue timezone semantics need QA.
+  function extractStartTimeFromName(name) {
+    var pattern = /\bstarts?(?:\s+times?)?\s*[-–—:]*\s*(?:at\s+)?(\d{1,2})(?:[:.](\d{2}))?\s*([ap])\.?\s*m\.?/ig;
+    var text = clean(name), match, found = '';
+    while ((match = pattern.exec(text))) {
+      var hour = Number(match[1]), minute = Number(match[2] || 0);
+      if (hour < 1 || hour > 12 || minute > 59) return '';
+      hour = hour % 12 + (match[3].toLowerCase() === 'p' ? 12 : 0);
+      var value = ('0' + hour).slice(-2) + ':' + ('0' + minute).slice(-2) + ':00';
+      if (found && found !== value) return '';
+      found = value;
+    }
+    return found;
+  }
+
+  function resolveStartAt(item) {
+    item = item || {};
+    var completeCandidates = [item.start_at, item.event_start_at,
+      item.item_start_at, item.item_datetime, item.event_datetime,
+      item.datetime, item.item_date, item.event_date, item.date];
+    for (var i = 0; i < completeCandidates.length; i++) {
+      var complete = clean(completeCandidates[i]);
+      if (isIsoDateTime(complete)) return complete;
+    }
+    var date = first([item.item_date, item.event_date, item.date]);
+    if (!isCalendarDate(date)) return '';
+    var time = first([item.item_time, item.event_time, item.start_time, item.time]);
+    if (time) {
+      var m = /^(\d{2}:\d{2})(?::(\d{2})(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(time);
+      if (!m) return '';
+      var combined = date + 'T' + m[1] + ':' + (m[2] || '00') + (m[3] || '') + (m[4] || '');
+      return isIsoDateTime(combined) ? combined : '';
+    }
+    var labelTime = extractStartTimeFromName(first([item.item_name, item.event_name, item.name]));
+    var result = labelTime ? date + 'T' + labelTime : '';
+    return isIsoDateTime(result) ? result : '';
   }
 
   function numberOrZero(value) {
@@ -189,11 +241,7 @@
       start_at: first([
         storedEvent.start_at,
         storedEvent.start_time,
-        item.start_at,
-        item.event_start_at,
-        item.item_start_at,
-
-        isIsoDateTime(item.item_date) ? item.item_date : ''
+        resolveStartAt(item)
       ]),
 
       event_url: first([
@@ -216,7 +264,9 @@
       storedEvent.timezone,
       item.timezone,
       item.event_timezone,
-      item.item_timezone
+      item.item_timezone,
+      ecommerce.timezone,
+      purchaseEntry.timezone
     ]);
 
     var thumbnailUrl = first([
@@ -317,27 +367,34 @@
     var sourceId = first([item.ticketed_event_id, item.event_id]);
     var cachedId = first([stored.event_id, stored.id]);
     if (sourceId && cachedId && sourceId !== cachedId) return true;
+    var sourceZone = first([item.timezone, item.event_timezone, item.item_timezone,
+      ecommerce.timezone, purchaseEntry.timezone]);
+    var cachedZone = clean(stored.timezone);
+    if (sourceZone && cachedZone && sourceZone !== cachedZone) return true;
 
     var sourceUrl = first([item.event_url, item.item_url, item.url]);
     var sourceSlot = first([item.slot_id, slotFromUrl(sourceUrl)]);
     var cachedSlot = slotFromUrl(first([stored.event_url, stored.url]));
     if (sourceSlot && cachedSlot && sourceSlot !== cachedSlot) return true;
 
-    var sourceStart = first([
-      item.start_at, item.event_start_at, item.item_start_at,
-      isIsoDateTime(item.item_date) ? item.item_date : ''
-    ]);
+    var sourceStart = resolveStartAt(item);
     var cachedStart = first([stored.start_at, stored.start_time]);
     if (isIsoDateTime(sourceStart) && isIsoDateTime(cachedStart)) {
       var offset = /(?:Z|[+-]\d{2}:?\d{2})$/i;
       if (offset.test(sourceStart) && offset.test(cachedStart)) {
         if (Date.parse(sourceStart) !== Date.parse(cachedStart)) return true;
-      } else if (sourceStart.slice(0, 16) !== cachedStart.slice(0, 16)) {
-        return true;
+      } else {
+        // Compare wall-clock fields only, never Date.parse() local time.
+        // Missing offset is not proof of a different event timezone.
+        var wall = function (value) {
+          var text = value.replace(/(?:Z|[+-]\d{2}:?\d{2})$/i, '');
+          return text.length === 16 ? text + ':00' : text;
+        };
+        if (wall(sourceStart) !== wall(cachedStart)) return true;
       }
     }
-    var sourceDate = clean(item.item_date);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(sourceDate) &&
+    var sourceDate = first([item.item_date, item.event_date, item.date]);
+    if (!sourceStart && isCalendarDate(sourceDate) &&
         isIsoDateTime(cachedStart) && sourceDate !== cachedStart.slice(0, 10)) {
       return true;
     }
