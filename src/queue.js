@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { pushEvents, pushOrders } from './hive.js';
 import { createQueueStore } from './queue-store.js';
+import { createQueueScheduler } from './queue-scheduler.js';
 
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL;
 const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -238,12 +239,14 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
     } finally { await stopHeartbeat(); }
   }
   let running = false;
-  async function drainOnce() {
+  async function drainOnce({ recover = true } = {}) {
     if (running) return 0;
     running = true;
     try {
-      const recovered = await store.recoverExpired();
-      if (recovered) logger.warn('QUEUE recovered ' + recovered + ' expired claims');
+      if (recover) {
+        const recovered = await store.recoverExpired();
+        if (recovered) logger.warn('QUEUE recovered ' + recovered + ' expired claims');
+      }
       let count = 0;
       while (count < batchSize) {
         const claim = await store.claim();
@@ -258,7 +261,7 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
 }
 
 // Preserve the public API consumed by server.js; tests inject dependencies.
-let worker, timer;
+let worker, scheduler;
 function getWorker() {
   if (!queueEnabled) throw new Error('Queue disabled');
   if (!worker) {
@@ -268,18 +271,26 @@ function getWorker() {
   }
   return worker;
 }
-export async function enqueue(kind, data) { return getWorker().enqueue(kind, data); }
+export async function enqueue(kind, data) {
+  const jobId = await getWorker().enqueue(kind, data);
+  scheduler?.wake();
+  return jobId;
+}
 export async function queueDepth() { return queueEnabled ? getWorker().queueDepth() : null; }
 export function startWorker() {
   if (!queueEnabled) {
     console.warn('Queue disabled: falling back to inline delivery; writes can be lost on 429.');
     return;
   }
-  if (timer) return;
+  if (scheduler) return;
   const active = getWorker();
   positive(TICK_MS, 'worker tick');
-  timer = setInterval(() => {
-    active.drainOnce().catch(() => console.error('Queue worker error; will retry next tick'));
-  }, TICK_MS);
-  console.log('Hive queue worker started (tick ' + TICK_MS + 'ms)');
+  const idleMaxMs = Math.max(TICK_MS, 60000);
+  const recoveryMs = Math.max(TICK_MS, 60000);
+  const errorMinMs = Math.max(TICK_MS, 5000);
+  const errorMaxMs = Math.max(errorMinMs, 120000);
+  scheduler = createQueueScheduler({ drain: active.drainOnce, minMs: TICK_MS,
+    idleMaxMs, recoveryMs, errorMinMs, errorMaxMs,
+    onError: delay => console.error('Queue worker error; retry in ' + delay + 'ms') });
+  console.log('Hive queue worker started (tick ' + TICK_MS + 'ms; idle max ' + idleMaxMs + 'ms; recovery ' + recoveryMs + 'ms)');
 }
