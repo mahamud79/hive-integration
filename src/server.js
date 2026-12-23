@@ -7,6 +7,7 @@
 // Render: npm start      (uses the platform's environment variables)
 
 import http from 'node:http';
+import { oauthStartAccess } from './oauth-admin.js';
 import { URL } from 'node:url';
 
 import {
@@ -16,8 +17,8 @@ import {
 } from './pkce.js';
 
 import {
-  saveTokens,
-  tokensExist,
+  authorizeAndSaveTokens,
+  getAuthorizationStatus,
 } from './tokens.js';
 
 import {
@@ -135,30 +136,14 @@ const {
  */
 const pkceStore = new Map();
 
-function rememberPkce(
-  state,
-  verifier
-) {
-  const cutoff =
-    Date.now() -
-    10 * 60 * 1000;
-
-  for (
-    const [key, value]
-    of pkceStore
-  ) {
-    if (value.ts < cutoff) {
-      pkceStore.delete(key);
-    }
+function rememberPkce(state, verifier) {
+  const cutoff = Date.now() - 600000;
+  for (const [key, value] of pkceStore) {
+    if (value.ts <= cutoff) pkceStore.delete(key);
   }
-
-  pkceStore.set(
-    state,
-    {
-      verifier,
-      ts: Date.now(),
-    }
-  );
+  if (pkceStore.size >= 32) return false;
+  pkceStore.set(state, { verifier, ts: Date.now() });
+  return true;
 }
 
 function setCors(
@@ -361,10 +346,7 @@ async function exchangeCodeForTokens(
     });
 
   const response =
-    await fetch(
-      HIVE_TOKEN_URL,
-      {
-        method: 'POST',
+    await fetch(HIVE_TOKEN_URL, { method: 'POST', signal: AbortSignal.timeout(30000),
 
         headers: {
           'Content-Type':
@@ -381,9 +363,7 @@ async function exchangeCodeForTokens(
   if (!response.ok) {
     throw new Error(
       'Token exchange failed (' +
-      response.status +
-      '): ' +
-      text
+      response.status + ')'
     );
   }
 
@@ -503,6 +483,13 @@ const server =
         reqPath ===
           '/oauth/start'
       ) {
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        const access = oauthStartAccess(req.headers.authorization, process.env.OAUTH_ADMIN_SECRET);
+        if (access !== 200) {
+          if (access === 401) res.setHeader("WWW-Authenticate", 'Basic realm="OAuth administrator", charset="UTF-8"');
+          return sendHtml(res, access, "<h1>Administrator authorization required</h1>");
+        }
         const missing = [];
 
         if (
@@ -568,10 +555,7 @@ const server =
         const state =
           createState();
 
-        rememberPkce(
-          state,
-          verifier
-        );
+        if (!rememberPkce(state, verifier)) return sendHtml(res, 429, "<h1>Too many pending authorization sessions</h1>");
 
         /*
          * URL/searchParams is safer than manually joining
@@ -685,10 +669,7 @@ const server =
           return sendHtml(
             res,
             400,
-            '<h1>Authorization failed</h1>' +
-            '<pre>' +
-            error +
-            '</pre>'
+            '<h1>Authorization failed</h1><p>Authorization was not completed.</p>'
           );
         }
 
@@ -707,7 +688,8 @@ const server =
             state
           );
 
-        if (!entry) {
+        if (!entry || !Number.isFinite(entry.ts) || Date.now() - entry.ts >= 600000) {
+          if (entry) pkceStore.delete(state);
           return sendHtml(
             res,
             400,
@@ -721,15 +703,7 @@ const server =
         );
 
         try {
-          const tokens =
-            await exchangeCodeForTokens(
-              code,
-              entry.verifier
-            );
-
-          await saveTokens(
-            tokens
-          );
+          await authorizeAndSaveTokens(() => exchangeCodeForTokens(code, entry.verifier));
 
           return sendHtml(
             res,
@@ -744,10 +718,7 @@ const server =
           return sendHtml(
             res,
             500,
-            '<h1>Token exchange failed</h1>' +
-            '<pre>' +
-            error.message +
-            '</pre>'
+            '<h1>Authorization could not be completed</h1><p>Contact the integration administrator.</p>'
           );
         }
       }
@@ -763,15 +734,14 @@ const server =
           reqPath === '/'
         )
       ) {
-        const authorized =
-          await tokensExist();
+        const authorization = await getAuthorizationStatus();
 
         let queue = null;
 
         try {
           queue = await queueDepth();
         } catch (err) {
-          queue = { error: err.message };
+          queue = { error: 'Queue status unavailable' };
         }
 
         return sendJson(
@@ -780,7 +750,7 @@ const server =
           {
             ok: true,
 
-            authorized,
+            ...authorization,
 
             queue,
 

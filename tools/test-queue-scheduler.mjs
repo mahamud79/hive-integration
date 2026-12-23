@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createQueueScheduler } from '../src/queue-scheduler.js';
+import { createQueueScheduler, QueueAuthorizationDeferred } from '../src/queue-scheduler.js';
 
 function fixture(drain = async () => 0, options = {}) {
   let time = 0, seq = 0;
@@ -95,3 +95,6 @@ test('continuous work does not starve periodic recovery', async () => {
   while (f.next() <= 121000) await f.advance();
   assert.deepEqual(f.calls.filter(c => c.recover).map(c => c.at), [1000, 61000, 121000]);
 });
+
+test("authorization cooldown blocks wakeups and clears after success",async()=>{let attempt=0;const diagnostics=[];const f=fixture(async()=>{if(++attempt===1)throw new QueueAuthorizationDeferred();return 0;},{onError:(delay,reason)=>diagnostics.push({delay,reason})});await f.advance();assert.equal(f.next(),61500);f.scheduler.wake();f.scheduler.wake();assert.equal(f.next(),61500);assert.deepEqual(diagnostics,[{delay:60500,reason:"authorization"}]);await f.advance();assert.equal(f.calls.length,2);f.scheduler.wake();assert.equal(f.next(),f.time());});
+test("storage error after authorization cooldown starts normal backoff",async()=>{let attempt=0;const f=fixture(async()=>{if(++attempt===1)throw new QueueAuthorizationDeferred();throw Error("fixture storage failure");});await f.advance();await f.advance();assert.equal(f.next(),f.time()+5000);assert.deepEqual(f.errors,[60500,5000]);f.scheduler.wake();assert.equal(f.next(),f.time()+5000);});
