@@ -4,16 +4,42 @@ import { schedule } from './limiter.js';
 
 const { HIVE_API_BASE, HIVE_CLIENT_ID } = process.env;
 
-// Returns a valid access token, refreshing proactively if it has expired.
-async function getAccessToken() {
-  let tokens = await loadTokens();
-
-  if (isExpired(tokens)) {
-    console.log('Access token expired - refreshing...');
-    tokens = await refreshTokens();
+// Log only validated rate-limit metadata. Preserve the original Retry-After
+// header for retry scheduling; it must not be copied directly into logs.
+function safeLimitHeader(value) {
+  if (typeof value !== 'string' || !/^\d{1,15}$/.test(value)) return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+function safeRetryAfterHeader(value) {
+  const seconds = safeLimitHeader(value);
+  if (seconds !== null) return seconds;
+  if (typeof value === 'string' && /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return 'http-date';
   }
+  return null;
+}
 
-  return tokens.access_token;
+// Returns a valid access token, refreshing proactively if it has expired.
+export class AuthorizationUnavailableError extends Error {
+  constructor(status) {
+    super('Hive authorization unavailable');
+    this.name = 'AuthorizationUnavailableError';
+    if (status === 401) this.status = status;
+  }
+}
+async function getAccessToken() {
+  try {
+    let tokens = await loadTokens();
+    if (isExpired(tokens)) {
+      console.log('Access token expired - refreshing...');
+      tokens = await refreshTokens(tokens?.access_token);
+    }
+    return tokens.access_token;
+  } catch {
+    throw new AuthorizationUnavailableError();
+  }
 }
 
 /**
@@ -256,7 +282,7 @@ export async function hiveRequest(
     res.status === 401 &&
     !_retried
   ) {
-    await refreshTokens();
+    try { await refreshTokens(accessToken); } catch { throw new AuthorizationUnavailableError(); }
 
     return hiveRequest(
       method,
@@ -272,9 +298,9 @@ export async function hiveRequest(
 
     console.log(
     'HIVE LIMITS ' + path + ': limit=' +
-    res.headers.get('x-ratelimit-limit') +
-    ' remaining=' + res.headers.get('x-ratelimit-remaining') +
-    ' retry-after=' + res.headers.get('retry-after')
+    safeLimitHeader(res.headers.get('x-ratelimit-limit')) +
+    ' remaining=' + safeLimitHeader(res.headers.get('x-ratelimit-remaining')) +
+    ' retry-after=' + safeRetryAfterHeader(res.headers.get('retry-after'))
   );
 
 
@@ -283,6 +309,7 @@ export async function hiveRequest(
    * Any 2xx response is considered successful here.
    */
   if (!res.ok) {
+    if (res.status === 401) throw new AuthorizationUnavailableError(401);
     const err =
       new Error(
         `Hive ${method} ${path} failed (${res.status})`

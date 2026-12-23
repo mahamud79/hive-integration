@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { URL } from 'node:url';
 import { createCodeVerifier, createCodeChallenge, createState } from './pkce.js';
-import { saveTokens } from './tokens.js';
+import { authorizeAndSaveTokens } from './tokens.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -39,15 +39,14 @@ async function exchangeCodeForTokens(code, codeVerifier) {
     code_verifier: codeVerifier,
   });
 
-  const res = await fetch(HIVE_TOKEN_URL, {
-    method: 'POST',
+  const res = await fetch(HIVE_TOKEN_URL, { method: 'POST', signal: AbortSignal.timeout(30000),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
   });
 
   const text = await res.text();
   if (!res.ok) {
-    throw new Error('Token exchange failed (' + res.status + '): ' + text);
+    throw new Error('Token exchange failed (' + res.status + ')');
   }
   return JSON.parse(text);
 }
@@ -58,6 +57,8 @@ function main() {
   const codeVerifier = createCodeVerifier();
   const codeChallenge = createCodeChallenge(codeVerifier);
   const state = createState();
+  const callbackExpiresAt = Date.now() + 600000;
+  let callbackConsumed = false;
 
   // Build the query string MANUALLY so spaces in `scope` are encoded as %20
   // (matching Hive's docs) rather than the "+" that URLSearchParams emits.
@@ -94,30 +95,22 @@ function main() {
     const returnedState = reqUrl.searchParams.get('state');
     const code = reqUrl.searchParams.get('code');
     const error = reqUrl.searchParams.get('error');
-
+    if (req.method !== 'GET') { res.writeHead(405).end('Method not allowed'); return; }
+    if (returnedState !== state) { res.writeHead(400).end('Invalid authorization state'); return; }
+    if (Date.now() >= callbackExpiresAt) { res.writeHead(400).end('Authorization session expired'); return; }
+    if (callbackConsumed) { res.writeHead(409).end('Authorization session already consumed'); return; }
+    if (!code && !error) { res.writeHead(400).end('Missing authorization code'); return; }
+    callbackConsumed = true;
     if (error) {
       res.writeHead(400, { 'Content-Type': 'text/html' });
-      res.end('<h1>Authorization failed</h1><pre>' + error + '</pre>');
-      console.error('Authorization error:', error);
+      res.end('<h1>Authorization failed</h1>');
+      console.error('Authorization was not completed');
       process.exitCode = 1;
-      server.closeAllConnections?.();
       server.close();
       return;
     }
-
-    if (returnedState !== state) {
-      res.writeHead(400, { 'Content-Type': 'text/html' });
-      res.end('<h1>State mismatch</h1><p>Possible CSRF. Aborting.</p>');
-      console.error('State mismatch - aborting.');
-      process.exitCode = 1;
-      server.closeAllConnections?.();
-      server.close();
-      return;
-    }
-
     try {
-      const tokens = await exchangeCodeForTokens(code, codeVerifier);
-      await saveTokens(tokens);
+      await authorizeAndSaveTokens(() => exchangeCodeForTokens(code, codeVerifier));
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end('<h1>Success!</h1><p>Tokens saved. You can close this tab and return to the terminal.</p>');
       console.log('');
@@ -127,8 +120,8 @@ function main() {
       server.close();
     } catch (e) {
       res.writeHead(500, { 'Content-Type': 'text/html' });
-      res.end('<h1>Token exchange failed</h1><pre>' + e.message + '</pre>');
-      console.error(e.message);
+      res.end('<h1>Authorization could not be completed</h1><p>Contact the integration administrator.</p>');
+      console.error('Authorization exchange or persistence failed');
       process.exitCode = 1;
       server.closeAllConnections?.();
       server.close();

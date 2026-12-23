@@ -1,4 +1,4 @@
-﻿name: Queue Reliability Tests
+name: Queue Reliability Tests
 
 on:
   push:
@@ -51,6 +51,9 @@ jobs:
 
       - name: Run real Redis tests
         run: node --test tools/test-queue-redis.js
+
+      - name: Run OAuth Redis integration tests
+        run: node tools/test-oauth-redis.mjs
 
       - name: Cleanup Redis
         if: always()

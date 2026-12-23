@@ -1,9 +1,9 @@
 // Durable, at-least-once Redis-backed queue. Acknowledgement means Hive
 // accepted the request, not that downstream processing has completed.
 import { randomUUID } from 'node:crypto';
-import { pushEvents, pushOrders } from './hive.js';
+import { pushEvents, pushOrders, AuthorizationUnavailableError } from './hive.js';
 import { createQueueStore } from './queue-store.js';
-import { createQueueScheduler } from './queue-scheduler.js';
+import { createQueueScheduler, QueueAuthorizationDeferred } from './queue-scheduler.js';
 
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL;
 const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
@@ -14,6 +14,7 @@ const EVENT_TTL = Number(process.env.HIVE_EVENT_CACHE_TTL || 3600);
 const TICK_MS = Number(process.env.HIVE_WORKER_TICK_MS || 1000);
 const LEASE_MS = Number(process.env.HIVE_QUEUE_LEASE_MS || 120000);
 const DEPENDENCY_WAIT_MS = 60000;
+const AUTHORIZATION_WAIT_MS = 60000;
 
 export function isMissingEventError(err, job) {
   if (err?.status !== 422 || job.kind !== 'order' || !job.data?.event ||
@@ -206,6 +207,12 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
         return;
       }
       const err = failure.cause;
+      if (err instanceof AuthorizationUnavailableError) {
+        const delay = AUTHORIZATION_WAIT_MS + Math.max(0, Math.min(499, Math.floor(random() * 500)));
+        const moved = await store.retry(claim, job, delay);
+        logger.warn(moved ? 'QUEUE authorization unavailable; delivery deferred' : 'QUEUE AUTH DEFER claim no longer owned');
+        return true;
+      }
       const status = Number.isInteger(err?.status) ? err.status : null;
       const missing = failure.phase === 'order' && isMissingEventError(err, job);
       const attempts = job.attempts + 1;
@@ -239,7 +246,7 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
     } finally { await stopHeartbeat(); }
   }
   let running = false;
-  async function drainOnce({ recover = true } = {}) {
+  async function drainOnce({ recover = true, authorizationBackoff = false } = {}) {
     if (running) return 0;
     running = true;
     try {
@@ -252,7 +259,11 @@ export function createQueueWorker({ store, redis, pushEvents, pushOrders,
         const claim = await store.claim();
         if (!claim) break;
         count++;
-        await processClaim(claim);
+        const authorizationDeferred = await processClaim(claim);
+        if (authorizationDeferred) {
+          if (authorizationBackoff) throw new QueueAuthorizationDeferred();
+          break;
+        }
       }
       return count;
     } finally { running = false; }
@@ -289,8 +300,8 @@ export function startWorker() {
   const recoveryMs = Math.max(TICK_MS, 60000);
   const errorMinMs = Math.max(TICK_MS, 5000);
   const errorMaxMs = Math.max(errorMinMs, 120000);
-  scheduler = createQueueScheduler({ drain: active.drainOnce, minMs: TICK_MS,
+  scheduler = createQueueScheduler({ drain: args => active.drainOnce({ ...args, authorizationBackoff: true }), minMs: TICK_MS,
     idleMaxMs, recoveryMs, errorMinMs, errorMaxMs,
-    onError: delay => console.error('Queue worker error; retry in ' + delay + 'ms') });
+    onError: (delay, reason) => console.error(reason === 'authorization' ? 'QUEUE AUTHORIZATION UNAVAILABLE; worker cooldown ' + delay + 'ms' : 'Queue worker error; retry in ' + delay + 'ms') });
   console.log('Hive queue worker started (tick ' + TICK_MS + 'ms; idle max ' + idleMaxMs + 'ms; recovery ' + recoveryMs + 'ms)');
 }
